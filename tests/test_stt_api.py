@@ -58,6 +58,7 @@ def test_embed_url_ssrf_validation() -> None:
 
 def test_clean_segment_text_and_hallucination_guard() -> None:
     assert clean_segment_text("  أهلاً   بيكم  في  الدرس  ", 0.05) == "أهلاً بيكم في الدرس"
+    assert clean_segment_text("السلام عليكم ،كيف الحال ؟تمام .", 0.05) == "السلام عليكم، كيف الحال؟ تمام."
     assert clean_segment_text("اشتركوا في القناة", 0.65) == ""
     assert clean_segment_text("Thank you for watching.", 0.50) == ""
     assert clean_segment_text("كلمة كلمة كلمة كلمة كلمة", 0.05) == "كلمة"

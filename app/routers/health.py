@@ -22,9 +22,11 @@ def health_check() -> dict:
     return {
         "status": "ok",
         "service": "motafawweq-ai",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "capabilities": [
             "speech_to_text",
+            "arabic_proofreading",
+            "lecture_explanation",
             "chapter_indexing",
             "concept_graph",
             "quiz_generation",

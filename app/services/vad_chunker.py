@@ -84,8 +84,8 @@ def segment_speech_with_vad(
     sample_rate: int = SAMPLE_RATE,
     target_chunk_sec: float = 16.0,
     max_chunk_sec: float = 24.0,
-    max_merge_gap_sec: float = 1.2,
-    pad_sec: float = 0.15,
+    max_merge_gap_sec: float = 1.25,
+    pad_sec: float = 0.22,
 ) -> list[SpeechChunk]:
     """Run CPU Silero VAD and group speech spans into timestamped chunks <= max_chunk_sec."""
     total_samples = int(audio.shape[0])
@@ -97,9 +97,9 @@ def segment_speech_with_vad(
         from faster_whisper.vad import VadOptions, get_speech_timestamps
 
         vad_opts = VadOptions(
-            threshold=0.40,
-            min_speech_duration_ms=250,
-            min_silence_duration_ms=450,
+            threshold=0.38,
+            min_speech_duration_ms=220,
+            min_silence_duration_ms=420,
             speech_pad_ms=int(pad_sec * 1000),
         )
         timestamps = get_speech_timestamps(audio, vad_options=vad_opts, sampling_rate=sample_rate)

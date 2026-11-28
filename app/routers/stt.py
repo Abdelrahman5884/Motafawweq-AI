@@ -73,6 +73,7 @@ async def create_file_transcription_job(
     file: UploadFile = File(...),
     language: str | None = Form(default=None),
     speaker: str | None = Form(default=None),
+    context: str | None = Form(default=None),
     settings: Settings = Depends(get_settings),
 ) -> SttJobStatusResponse:
     temp_path = await _persist_upload_to_temp(file, settings)
@@ -81,6 +82,7 @@ async def create_file_transcription_job(
         temp_path,
         language=language,
         speaker=(speaker or "المعلم").strip() or "المعلم",
+        context=(context or "").strip()[:400] or None,
     )
 
 
@@ -105,6 +107,7 @@ def create_url_transcription_job(
         safe_url,
         language=payload.language,
         speaker=(payload.speaker or "المعلم").strip() or "المعلم",
+        context=(payload.context or "").strip()[:400] or None,
     )
 
 
@@ -129,6 +132,7 @@ async def transcribe_sync(
     file: UploadFile = File(...),
     language: str | None = Form(default=None),
     speaker: str | None = Form(default=None),
+    context: str | None = Form(default=None),
     settings: Settings = Depends(get_settings),
 ) -> TranscribeResult:
     """Synchronous transcription endpoint for short clips and direct diagnostics."""
@@ -138,6 +142,7 @@ async def transcribe_sync(
             temp_path,
             language=language,
             speaker=(speaker or "المعلم").strip() or "المعلم",
+            context=(context or "").strip()[:400] or None,
         )
     except ValueError as exc:
         raise HTTPException(

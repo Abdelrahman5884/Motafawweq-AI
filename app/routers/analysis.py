@@ -28,7 +28,15 @@ router = APIRouter(
 )
 
 ALLOWED_DOC_EXTENSIONS = {".pdf", ".txt", ".md", ".docx", ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-ALLOWED_TASKS: set[str] = {"chapters", "concept_graph", "quiz", "summary", "student_coach"}
+ALLOWED_TASKS: set[str] = {
+    "polish_transcript",
+    "explanation",
+    "chapters",
+    "concept_graph",
+    "quiz",
+    "summary",
+    "student_coach",
+}
 
 
 @router.post(

@@ -103,11 +103,30 @@ def decode_and_prepare_audio(file_path: Path) -> tuple[np.ndarray, float]:
     if abs(mean_val) > 1e-5:
         audio = audio - mean_val
 
-    # Peak-safe gentle loudness boost for very quiet classroom/mic recordings
+    # Gentle high-pass pre-emphasis / rumble filter (~80 Hz) to suppress mic hum & AC noise
+    if audio.shape[0] > 32:
+        # 1st-order high-pass IIR approximation via short moving-average subtraction (~12.5 ms window)
+        win = max(16, int(TARGET_SAMPLE_RATE / 80))
+        if audio.shape[0] > win * 2:
+            cumsum = np.cumsum(np.insert(audio.astype(np.float64), 0, 0.0))
+            low_freq = (cumsum[win:] - cumsum[:-win]) / float(win)
+            pad_left = win // 2
+            pad_right = audio.shape[0] - low_freq.shape[0] - pad_left
+            baseline = np.pad(low_freq, (pad_left, max(0, pad_right)), mode="edge")[: audio.shape[0]]
+            audio = (audio - baseline.astype(np.float32)).astype(np.float32)
+
+    # RMS + peak-safe speech leveling for consistent classroom & phone mic ASR clarity
     peak = float(np.max(np.abs(audio)))
-    if 0.001 < peak < 0.25:
-        gain = min(0.75 / peak, 12.0)
-        audio = np.clip(audio * gain, -0.98, 0.98)
+    if peak > 0.001:
+        active_samples = audio[np.abs(audio) > peak * 0.05]
+        rms = float(np.sqrt(np.mean(active_samples * active_samples))) if active_samples.size > 0 else 0.0
+        if 0.002 < rms < 0.11:
+            target_gain = min(0.125 / rms, 0.92 / peak, 10.0)
+            if target_gain > 1.05:
+                audio = np.clip(audio * target_gain, -0.96, 0.96)
+        elif peak < 0.25:
+            gain = min(0.75 / peak, 10.0)
+            audio = np.clip(audio * gain, -0.96, 0.96)
 
     return audio, duration_seconds
 

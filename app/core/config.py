@@ -47,12 +47,13 @@ class Settings(BaseSettings):
     stt_preload_on_startup: bool = Field(default=True, alias="STT_PRELOAD_ON_STARTUP")
     stt_cpu_threads: int = Field(default=6, alias="STT_CPU_THREADS")
 
-    # Local Bilingual Structured-JSON LLM (Chapters, NotebookLM Concept Graph, Quiz & Summary)
-    llm_model: str = Field(default="unsloth/Qwen2.5-3B-Instruct-bnb-4bit", alias="LLM_MODEL")
+    # Local Bilingual Structured-JSON LLM (Arabic Proofreading, Lecture Explanation, Chapters, Mind Map, Quiz & Coach)
+    llm_model: str = Field(default="unsloth/Qwen3-4B-Instruct-2507-bnb-4bit", alias="LLM_MODEL")
+    llm_fallback_model: str = Field(default="unsloth/Qwen2.5-3B-Instruct-bnb-4bit", alias="LLM_FALLBACK_MODEL")
     llm_device: str = Field(default="auto", alias="LLM_DEVICE")
     llm_quantization: str = Field(default="4bit", alias="LLM_QUANTIZATION")
-    llm_max_input_chars: int = Field(default=18000, alias="LLM_MAX_INPUT_CHARS")
-    llm_max_new_tokens: int = Field(default=3072, alias="LLM_MAX_NEW_TOKENS")
+    llm_max_input_chars: int = Field(default=22000, alias="LLM_MAX_INPUT_CHARS")
+    llm_max_new_tokens: int = Field(default=3584, alias="LLM_MAX_NEW_TOKENS")
     llm_default_quiz_count: int = Field(default=5, alias="LLM_DEFAULT_QUIZ_COUNT")
 
     # Resource safety limits

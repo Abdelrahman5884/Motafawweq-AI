@@ -52,6 +52,7 @@ class UrlTranscribeRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2000)
     language: str | None = Field(default=None, max_length=16)
     speaker: str | None = Field(default=None, max_length=120)
+    context: str | None = Field(default=None, max_length=400)
 
     @field_validator("language")
     @classmethod

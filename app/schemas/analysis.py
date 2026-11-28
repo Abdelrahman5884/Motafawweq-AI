@@ -6,7 +6,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-AnalysisTaskName = Literal["chapters", "concept_graph", "quiz", "summary", "student_coach"]
+AnalysisTaskName = Literal[
+    "polish_transcript",
+    "explanation",
+    "chapters",
+    "concept_graph",
+    "quiz",
+    "summary",
+    "student_coach",
+]
 
 
 class AnalysisSegmentInput(BaseModel):
@@ -35,7 +43,7 @@ class AnalysisJobCreateRequest(BaseModel):
     tasks: list[AnalysisTaskName] = Field(
         default_factory=lambda: ["chapters", "concept_graph"],
         min_length=1,
-        max_length=5,
+        max_length=7,
     )
     quiz_count: int = Field(default=5, ge=2, le=12)
     segments: list[AnalysisSegmentInput] = Field(default_factory=list, max_length=1500)
@@ -98,6 +106,38 @@ class StudentCoachReport(BaseModel):
     diagnoses: list[WeakAreaDiagnosisItem] = Field(default_factory=list)
 
 
+class ExplanationSectionItem(BaseModel):
+    id: str
+    titleAr: str
+    titleEn: str
+    startSeconds: int = Field(default=0, ge=0)
+    timestamp: str = "00:00"
+    explanationAr: str
+    explanationEn: str
+    keyPointsAr: list[str] = Field(default_factory=list)
+    keyPointsEn: list[str] = Field(default_factory=list)
+    exampleOrAnalogyAr: str | None = None
+    exampleOrAnalogyEn: str | None = None
+
+
+class KeyTermItem(BaseModel):
+    termAr: str
+    termEn: str | None = None
+    meaningAr: str
+    meaningEn: str | None = None
+
+
+class LectureExplanation(BaseModel):
+    overviewAr: str
+    overviewEn: str
+    sections: list[ExplanationSectionItem] = Field(default_factory=list)
+    keyTerms: list[KeyTermItem] = Field(default_factory=list)
+    examTipsAr: list[str] = Field(default_factory=list)
+    examTipsEn: list[str] = Field(default_factory=list)
+    takeawaySummaryAr: str = ""
+    takeawaySummaryEn: str = ""
+
+
 class AnalysisResult(BaseModel):
     model: str
     device: str
@@ -106,6 +146,8 @@ class AnalysisResult(BaseModel):
     processing_seconds: float
     summary_ar: str | None = None
     summary_en: str | None = None
+    polished_segments: list[AnalysisSegmentInput] = Field(default_factory=list)
+    explanation: LectureExplanation | None = None
     chapters: list[ChapterItem] = Field(default_factory=list)
     concept_graph: ConceptGraphNode | None = None
     concepts_count: int = Field(default=0, ge=0)

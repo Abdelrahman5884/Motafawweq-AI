@@ -97,6 +97,8 @@ MULTISPACE_RE = re.compile(r"\s+")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
 ASR_TAG_RE = re.compile(r"<\|?/?[a-zA-Z0-9_\- ]+\|?>|language\s+[A-Za-z]+\s*<asr_text>", re.IGNORECASE)
 REPEAT_PHRASE_RE = re.compile(r"(\b\w+(?:\s+\w+){0,3}\b)(?:[\s،,]+?\1){3,}", re.UNICODE | re.IGNORECASE)
+SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([،؛؟.,:!])")
+MISSING_SPACE_AFTER_AR_PUNCT_RE = re.compile(r"([،؛؟!])([^\s\d\"'\)])")
 
 # Route to QwenCleo-ASR if Arabic is top OR Arabic probability >= threshold (for AR+EN code-switching)
 ARABIC_CODE_SWITCH_PROB_THRESHOLD = 0.25
@@ -129,6 +131,9 @@ def clean_segment_text(raw_text: str, no_speech_prob: float = 0.0) -> str:
 
     # Collapse extreme pathological repetition loops (4+ identical consecutive phrases)
     text = REPEAT_PHRASE_RE.sub(r"\1", text).strip()
+    # Normalize punctuation spacing cleanly without altering spoken words
+    text = SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
+    text = MISSING_SPACE_AFTER_AR_PUNCT_RE.sub(r"\1 \2", text).strip()
 
     lowered = text.lower().strip()
     if lowered in KNOWN_HALLUCINATION_EXACT and no_speech_prob >= 0.30:
@@ -528,6 +533,7 @@ class HybridSttEngine:
         speaker: str,
         started: float,
         progress_cb: ProgressCallback | None,
+        context: str | None = None,
     ) -> TranscribeResult:
         import torch
 
@@ -536,6 +542,8 @@ class HybridSttEngine:
 
         model = self._ensure_qwencleo_loaded()
         total_chunks = max(1, len(chunks))
+        base_context = (context or "").strip()[:280]
+        rolling_tail = ""
 
         if progress_cb:
             progress_cb(22, "transcribing", "ar", lang_prob, 0, int(round(total_dur)))
@@ -543,10 +551,27 @@ class HybridSttEngine:
         raw_segments: list[dict] = []
         with torch.inference_mode():
             for idx, ch in enumerate(chunks, start=1):
-                outputs = model.transcribe(
-                    audio=(ch.audio, SAMPLE_RATE),
-                    language="Arabic",
-                )
+                chunk_ctx_parts = [p for p in (base_context, rolling_tail) if p]
+                chunk_context = " | ".join(chunk_ctx_parts)[:380]
+
+                try:
+                    if chunk_context:
+                        outputs = model.transcribe(
+                            audio=(ch.audio, SAMPLE_RATE),
+                            context=chunk_context,
+                            language="Arabic",
+                        )
+                    else:
+                        outputs = model.transcribe(
+                            audio=(ch.audio, SAMPLE_RATE),
+                            language="Arabic",
+                        )
+                except TypeError:
+                    outputs = model.transcribe(
+                        audio=(ch.audio, SAMPLE_RATE),
+                        language="Arabic",
+                    )
+
                 text = ""
                 if outputs:
                     item = outputs[0]
@@ -554,6 +579,7 @@ class HybridSttEngine:
 
                 cleaned = clean_segment_text(text, no_speech_prob=0.0)
                 if cleaned:
+                    rolling_tail = cleaned[-120:].strip()
                     raw_segments.append(
                         {
                             "start": ch.start_sec,
@@ -603,6 +629,7 @@ class HybridSttEngine:
         speaker: str,
         started: float,
         progress_cb: ProgressCallback | None,
+        context: str | None = None,
     ) -> TranscribeResult:
         if progress_cb:
             progress_cb(16, "loading_model", language, None, 0, int(round(total_dur)))
@@ -632,6 +659,9 @@ class HybridSttEngine:
             },
             "hallucination_silence_threshold": 2.0,
         }
+
+        if context and context.strip():
+            transcribe_kwargs["initial_prompt"] = context.strip()[:220]
 
         if language is None:
             transcribe_kwargs["language_detection_segments"] = 3
@@ -702,6 +732,7 @@ class HybridSttEngine:
         *,
         language: str | None = None,
         speaker: str = "المعلم",
+        context: str | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscribeResult:
         started = time.perf_counter()
@@ -754,6 +785,7 @@ class HybridSttEngine:
                             speaker_clean,
                             started,
                             progress_cb,
+                            context=context,
                         )
                     except Exception as exc:
                         logger.exception("QwenCleo-ASR failed; falling back to Whisper large-v3: %s", exc)
@@ -764,6 +796,7 @@ class HybridSttEngine:
                             speaker_clean,
                             started,
                             progress_cb,
+                            context=context,
                         )
 
                 return self._transcribe_with_whisper(
@@ -773,6 +806,7 @@ class HybridSttEngine:
                     speaker_clean,
                     started,
                     progress_cb,
+                    context=context,
                 )
 
     def transcribe_file(
@@ -781,6 +815,7 @@ class HybridSttEngine:
         *,
         language: str | None = None,
         speaker: str = "المعلم",
+        context: str | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscribeResult:
         if progress_cb:
@@ -792,6 +827,7 @@ class HybridSttEngine:
             duration,
             language=language,
             speaker=speaker,
+            context=context,
             progress_cb=progress_cb,
         )
 
@@ -878,6 +914,7 @@ class SttJobManager:
         *,
         language: str | None = None,
         speaker: str = "المعلم",
+        context: str | None = None,
     ) -> SttJobStatusResponse:
         self._prune_expired()
         job_id = uuid.uuid4().hex
@@ -891,6 +928,7 @@ class SttJobManager:
             temp_file_path,
             language,
             speaker,
+            context,
         )
         return state.to_response()
 
@@ -900,6 +938,7 @@ class SttJobManager:
         *,
         language: str | None = None,
         speaker: str = "المعلم",
+        context: str | None = None,
     ) -> SttJobStatusResponse:
         self._prune_expired()
         job_id = uuid.uuid4().hex
@@ -913,6 +952,7 @@ class SttJobManager:
             url,
             language,
             speaker,
+            context,
         )
         return state.to_response()
 
@@ -960,6 +1000,7 @@ class SttJobManager:
         temp_file_path: Path,
         language: str | None,
         speaker: str,
+        context: str | None = None,
     ) -> None:
         try:
             self._update(job_id, status="processing", progress=5, stage="extracting_audio")
@@ -967,6 +1008,7 @@ class SttJobManager:
                 temp_file_path,
                 language=language,
                 speaker=speaker,
+                context=context,
                 progress_cb=self._progress_callback(job_id),
             )
             self._update(
@@ -1001,6 +1043,7 @@ class SttJobManager:
         url: str,
         language: str | None,
         speaker: str,
+        context: str | None = None,
     ) -> None:
         downloaded: Path | None = None
         try:
@@ -1014,6 +1057,7 @@ class SttJobManager:
                 downloaded,
                 language=language,
                 speaker=speaker,
+                context=context,
                 progress_cb=self._progress_callback(job_id),
             )
             self._update(

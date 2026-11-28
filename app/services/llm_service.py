@@ -1,10 +1,14 @@
-"""Local Bilingual EdTech Intelligence Engine (`Qwen/Qwen2.5-3B-Instruct`, 4-bit NF4).
+"""Local Bilingual EdTech Intelligence Engine (`unsloth/Qwen3-4B-Instruct-2507-bnb-4bit`, 4-bit NF4).
 
 Powers:
-1. Chapter Indexing (`chapters`) — chronological timestamped study chapters grounded in transcript segments.
-2. NotebookLM Concept Graph (`concept_graph`) — hierarchical interactive concept tree with timestamps & summaries.
-3. Smart Practice Quiz (`quiz`) — exam-grade MCQs with 4 options, verified answer index, and scientific rationale.
-4. Executive Lecture Summary (`summary`) — concise bilingual study overview.
+1. Arabic ASR Proofreading (`polish_transcript`) — LLM generative error correction fixing Arabic phonetic typos,
+   punctuation, and technical English terminology while strictly preserving timestamps and spoken meaning.
+2. Full AI Lecture Tutor Explanation (`explanation`) — detailed, student-friendly section-by-section lecture
+   teaching with examples, glossary of key terms, exam tips, and clickable timestamps.
+3. Chapter Indexing (`chapters`) — chronological timestamped study chapters grounded in transcript segments.
+4. NotebookLM Concept Graph (`concept_graph`) — deep hierarchical concept tree with timestamps & summaries.
+5. Smart Practice Quiz (`quiz`) — exam-grade MCQs with 4 options, verified answer index, and scientific rationale.
+6. Executive Lecture Summary (`summary`) & Student Weak-Area Coach (`student_coach`).
 
 Coordinates GPU VRAM with `HybridSttEngine` through `GpuCoordinator` so 6 GB RTX 4050 GPUs
 never experience CUDA Out-Of-Memory errors.
@@ -35,6 +39,9 @@ from app.schemas.analysis import (
     AnalysisTaskName,
     ChapterItem,
     ConceptGraphNode,
+    ExplanationSectionItem,
+    KeyTermItem,
+    LectureExplanation,
     QuizQuestionItem,
     StudentCoachReport,
     StudentMistakeInput,
@@ -47,6 +54,7 @@ logger = logging.getLogger(__name__)
 ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 MULTISPACE_RE = re.compile(r"\s+")
 OPTION_PREFIX_RE = re.compile(r"^(?:[أبجدهـa-dA-D1-4]\s*[\-\)\.\:]\s*)+")
@@ -1040,11 +1048,264 @@ def normalize_coach_report(
     )
 
 
+def _char_trigrams(text: str) -> set[str]:
+    norm = re.sub(r"\s+", " ", ARABIC_DIACRITICS_RE.sub("", (text or "").lower())).strip()
+    norm = norm.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
+    if len(norm) < 3:
+        return {norm} if norm else set()
+    return {norm[i : i + 3] for i in range(len(norm) - 2)}
+
+
+def is_safe_polish_edit(original: str, polished: str) -> bool:
+    """Verify an LLM ASR-proofread segment fixes typos without hallucinating or truncating content."""
+    orig = clean_str(original, max_len=4000)
+    cand = clean_str(polished, max_len=4000)
+    if not orig or not cand:
+        return False
+
+    len_ratio = len(cand) / max(1, len(orig))
+    if len_ratio < 0.45 or len_ratio > 2.0:
+        return False
+
+    orig_tri = _char_trigrams(orig)
+    cand_tri = _char_trigrams(cand)
+    if not orig_tri or not cand_tri:
+        return True
+
+    overlap = len(orig_tri & cand_tri) / max(1, min(len(orig_tri), len(cand_tri)))
+    return overlap >= 0.28
+
+
+def normalize_polished_batch(
+    raw_payload: object,
+    batch: list[AnalysisSegmentInput],
+) -> list[AnalysisSegmentInput]:
+    """Apply LLM-proofread text back onto each timestamped segment with strict anti-hallucination checks."""
+    items: list[dict] = []
+    if isinstance(raw_payload, dict):
+        raw_list = raw_payload.get("segments") or raw_payload.get("corrected") or raw_payload.get("items") or []
+        if isinstance(raw_list, list):
+            items = [x for x in raw_list if isinstance(x, dict)]
+    elif isinstance(raw_payload, list):
+        items = [x for x in raw_payload if isinstance(x, dict)]
+
+    by_index: dict[int, str] = {}
+    for pos, item in enumerate(items, start=1):
+        idx_raw = item.get("index") if item.get("index") is not None else item.get("id", pos)
+        try:
+            idx_num = int(str(idx_raw).strip().lstrip("#"))
+        except ValueError:
+            idx_num = pos
+        text_val = clean_str(
+            item.get("text") or item.get("polished") or item.get("corrected") or item.get("textAr"),
+            max_len=4000,
+        )
+        if text_val:
+            by_index[idx_num] = text_val
+
+    out: list[AnalysisSegmentInput] = []
+    for idx, seg in enumerate(batch, start=1):
+        candidate = by_index.get(idx)
+        chosen = candidate if (candidate and is_safe_polish_edit(seg.text, candidate)) else seg.text
+        out.append(
+            AnalysisSegmentInput(
+                start_seconds=seg.start_seconds,
+                end_seconds=seg.end_seconds,
+                timestamp=seg.timestamp or format_seconds(seg.start_seconds),
+                speaker=seg.speaker,
+                text=chosen,
+            )
+        )
+    return out
+
+
+def normalize_lecture_explanation(
+    raw_payload: object,
+    segments: list[AnalysisSegmentInput],
+    lesson_title: str,
+    duration_seconds: int,
+    lang: str,
+) -> LectureExplanation:
+    """Validate and normalize structured AI Tutor lecture explanation with grounded fallback."""
+    data = raw_payload if isinstance(raw_payload, dict) else {}
+    max_secs = max(duration_seconds, max((s.end_seconds for s in segments), default=0))
+
+    overview_ar = clean_str(
+        data.get("overviewAr") or data.get("overview_ar") or data.get("overview") or data.get("introduction"),
+        max_len=900,
+    )
+    overview_en = clean_str(
+        data.get("overviewEn") or data.get("overview_en") or data.get("overview") or overview_ar,
+        max_len=900,
+    )
+
+    sections: list[ExplanationSectionItem] = []
+    raw_sections = data.get("sections") or data.get("topics") or []
+    if isinstance(raw_sections, list):
+        for idx, item in enumerate(raw_sections[:10]):
+            if not isinstance(item, dict):
+                continue
+            title_ar = clean_str(item.get("titleAr") or item.get("title_ar") or item.get("title"), max_len=160)
+            title_en = clean_str(item.get("titleEn") or item.get("title_en") or item.get("title") or title_ar, max_len=160)
+            exp_ar = clean_str(
+                item.get("explanationAr") or item.get("explanation_ar") or item.get("explanation"),
+                max_len=1600,
+            )
+            exp_en = clean_str(
+                item.get("explanationEn") or item.get("explanation_en") or item.get("explanation") or exp_ar,
+                max_len=1600,
+            )
+            if not title_ar and not exp_ar:
+                continue
+            if not title_ar:
+                title_ar = f"المحور {idx + 1}" if lang == "ar" else f"Section {idx + 1}"
+            if not title_en:
+                title_en = title_ar
+            if not exp_ar:
+                exp_ar = title_ar
+            if not exp_en:
+                exp_en = exp_ar
+
+            raw_ts = item.get("startSeconds") if item.get("startSeconds") is not None else item.get("timestamp")
+            start_secs = parse_timestamp_seconds(raw_ts, fallback=segments[min(idx, len(segments) - 1)].start_seconds if segments else 0)
+            if segments:
+                start_secs = snap_to_segment_timestamp(start_secs, segments, max_secs)
+
+            kp_ar_raw = item.get("keyPointsAr") or item.get("key_points_ar") or item.get("keyPoints") or []
+            kp_en_raw = item.get("keyPointsEn") or item.get("key_points_en") or kp_ar_raw
+            kp_ar = [clean_str(x, max_len=240) for x in kp_ar_raw[:6] if clean_str(x)] if isinstance(kp_ar_raw, list) else []
+            kp_en = [clean_str(x, max_len=240) for x in kp_en_raw[:6] if clean_str(x)] if isinstance(kp_en_raw, list) else []
+
+            ex_ar = clean_str(
+                item.get("exampleOrAnalogyAr") or item.get("example_ar") or item.get("example"),
+                max_len=600,
+            ) or None
+            ex_en = clean_str(
+                item.get("exampleOrAnalogyEn") or item.get("example_en") or item.get("example") or ex_ar,
+                max_len=600,
+            ) or None
+
+            sections.append(
+                ExplanationSectionItem(
+                    id=f"exp-sec-{len(sections) + 1}",
+                    titleAr=title_ar,
+                    titleEn=title_en,
+                    startSeconds=start_secs,
+                    timestamp=format_seconds(start_secs),
+                    explanationAr=exp_ar,
+                    explanationEn=exp_en,
+                    keyPointsAr=kp_ar,
+                    keyPointsEn=kp_en,
+                    exampleOrAnalogyAr=ex_ar,
+                    exampleOrAnalogyEn=ex_en,
+                )
+            )
+
+    # Deterministic fallback grounded directly in transcript segments if LLM JSON was empty
+    if not sections and segments:
+        step = max(1, len(segments) // min(5, len(segments)))
+        for idx in range(0, len(segments), step):
+            chunk_segs = segments[idx : idx + step]
+            combined = clean_str(" ".join(s.text for s in chunk_segs), max_len=1200)
+            if not combined:
+                continue
+            first_seg = chunk_segs[0]
+            heading = clean_str(re.split(r"[،,.!?؟\n]", combined)[0], max_len=95) or (
+                f"الجزء {len(sections) + 1}" if lang == "ar" else f"Part {len(sections) + 1}"
+            )
+            sections.append(
+                ExplanationSectionItem(
+                    id=f"exp-sec-{len(sections) + 1}",
+                    titleAr=heading,
+                    titleEn=heading,
+                    startSeconds=first_seg.start_seconds,
+                    timestamp=format_seconds(first_seg.start_seconds),
+                    explanationAr=combined,
+                    explanationEn=combined,
+                    keyPointsAr=[],
+                    keyPointsEn=[],
+                )
+            )
+            if len(sections) >= 6:
+                break
+
+    key_terms: list[KeyTermItem] = []
+    raw_terms = data.get("keyTerms") or data.get("key_terms") or data.get("glossary") or []
+    if isinstance(raw_terms, list):
+        seen_terms: set[str] = set()
+        for item in raw_terms[:12]:
+            if not isinstance(item, dict):
+                continue
+            term_ar = clean_str(item.get("termAr") or item.get("term_ar") or item.get("term"), max_len=120)
+            term_en = clean_str(item.get("termEn") or item.get("term_en"), max_len=120) or None
+            meaning_ar = clean_str(
+                item.get("meaningAr") or item.get("meaning_ar") or item.get("meaning") or item.get("definition"),
+                max_len=400,
+            )
+            meaning_en = clean_str(
+                item.get("meaningEn") or item.get("meaning_en") or meaning_ar,
+                max_len=400,
+            ) or None
+            if not term_ar or not meaning_ar:
+                continue
+            key_norm = term_ar.lower()
+            if key_norm in seen_terms:
+                continue
+            seen_terms.add(key_norm)
+            key_terms.append(
+                KeyTermItem(
+                    termAr=term_ar,
+                    termEn=term_en,
+                    meaningAr=meaning_ar,
+                    meaningEn=meaning_en,
+                )
+            )
+
+    raw_tips_ar = data.get("examTipsAr") or data.get("exam_tips_ar") or data.get("examTips") or []
+    raw_tips_en = data.get("examTipsEn") or data.get("exam_tips_en") or raw_tips_ar
+    exam_tips_ar = [clean_str(x, max_len=280) for x in raw_tips_ar[:6] if clean_str(x)] if isinstance(raw_tips_ar, list) else []
+    exam_tips_en = [clean_str(x, max_len=280) for x in raw_tips_en[:6] if clean_str(x)] if isinstance(raw_tips_en, list) else []
+
+    takeaway_ar = clean_str(
+        data.get("takeawaySummaryAr") or data.get("takeaway_summary_ar") or data.get("takeaway"),
+        max_len=650,
+    )
+    takeaway_en = clean_str(
+        data.get("takeawaySummaryEn") or data.get("takeaway_summary_en") or takeaway_ar,
+        max_len=650,
+    )
+
+    if not overview_ar:
+        fallback_topic = clean_str(lesson_title, max_len=100) or "هذه الحصة"
+        overview_ar = (
+            f"شرح مبسّط ومنظّم لمحتوى «{fallback_topic}» يوضح الأفكار الأساسية والتفاصيل العملية خطوة بخطوة."
+            if lang == "ar"
+            else f"Structured study explanation of {fallback_topic}."
+        )
+    if not overview_en:
+        overview_en = overview_ar
+    if not takeaway_ar:
+        takeaway_ar = overview_ar
+    if not takeaway_en:
+        takeaway_en = overview_en
+
+    return LectureExplanation(
+        overviewAr=overview_ar,
+        overviewEn=overview_en,
+        sections=sections,
+        keyTerms=key_terms,
+        examTipsAr=exam_tips_ar,
+        examTipsEn=exam_tips_en,
+        takeawaySummaryAr=takeaway_ar,
+        takeawaySummaryEn=takeaway_en,
+    )
+
+
 ProgressCallback = Callable[[int, str], None]
 
 
 class LlmAnalysisEngine:
-    """VRAM-coordinated local Qwen2.5-3B-Instruct 4-bit NF4 engine for EdTech content generation."""
+    """VRAM-coordinated local Qwen3-4B-Instruct 4-bit NF4 engine (with Qwen2.5-3B fallback)."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -1055,6 +1316,7 @@ class LlmAnalysisEngine:
         self._model_lock = threading.Lock()
         self._model = None
         self._tokenizer = None
+        self._active_model_id: str = self.settings.llm_model
         self._device: str = "cpu"
         self._quantization: str = "4bit"
         self._load_error: str | None = None
@@ -1120,79 +1382,95 @@ class LlmAnalysisEngine:
             )
 
             started = time.perf_counter()
-            model_id = self.settings.llm_model
+            candidate_models = [self.settings.llm_model]
+            if self.settings.llm_fallback_model and self.settings.llm_fallback_model != self.settings.llm_model:
+                candidate_models.append(self.settings.llm_fallback_model)
+
             use_cuda = self.settings.llm_device in ("auto", "cuda") and torch.cuda.is_available()
+            last_exc: Exception | None = None
 
-            logger.info("Loading local LLM '%s' (cuda=%s)...", model_id, use_cuda)
-            tokenizer = AutoTokenizer.from_pretrained(model_id)
+            for model_id in candidate_models:
+                try:
+                    logger.info("Loading local LLM '%s' (cuda=%s)...", model_id, use_cuda)
+                    tokenizer = AutoTokenizer.from_pretrained(model_id)
 
-            if use_cuda:
-                free_b, _ = torch.cuda.mem_get_info(0)
-                free_mib = free_b / (1024 * 1024)
-                logger.info("CUDA free VRAM before LLM load: %.0f MiB", free_mib)
+                    if use_cuda:
+                        free_b, _ = torch.cuda.mem_get_info(0)
+                        free_mib = free_b / (1024 * 1024)
+                        logger.info("CUDA free VRAM before LLM load: %.0f MiB", free_mib)
 
-                is_prequantized = "bnb-4bit" in model_id.lower() or "bnb-8bit" in model_id.lower()
-                if is_prequantized and free_mib >= 2200:
-                    model = AutoModelForCausalLM.from_pretrained(
-                        model_id,
-                        device_map={"": 0},
-                    )
-                    self._device = "cuda"
-                    self._quantization = "nf4-4bit"
-                elif self.settings.llm_quantization == "4bit" and free_mib >= 2400:
-                    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-                    bnb = BitsAndBytesConfig(
-                        load_in_4bit=True,
-                        bnb_4bit_quant_type="nf4",
-                        bnb_4bit_compute_dtype=compute_dtype,
-                        bnb_4bit_use_double_quant=True,
-                    )
-                    model = AutoModelForCausalLM.from_pretrained(
-                        model_id,
-                        quantization_config=bnb,
-                        device_map={"": 0},
-                    )
-                    self._device = "cuda"
-                    self._quantization = "nf4-4bit"
-                elif free_mib >= 2400:
-                    bnb = BitsAndBytesConfig(load_in_8bit=True)
-                    model = AutoModelForCausalLM.from_pretrained(
-                        model_id,
-                        quantization_config=bnb,
-                        device_map={"": 0},
-                    )
-                    self._device = "cuda"
-                    self._quantization = "int8"
-                else:
-                    logger.warning("Low GPU VRAM (%.0f MiB); loading LLM on CPU.", free_mib)
-                    model = AutoModelForCausalLM.from_pretrained(
-                        model_id,
-                        dtype=torch.float32,
-                        device_map="cpu",
-                    )
-                    self._device = "cpu"
-                    self._quantization = "float32"
-            else:
-                model = AutoModelForCausalLM.from_pretrained(
-                    model_id,
-                    dtype=torch.float32,
-                    device_map="cpu",
-                )
-                self._device = "cpu"
-                self._quantization = "float32"
+                        is_prequantized = "bnb-4bit" in model_id.lower() or "bnb-8bit" in model_id.lower()
+                        if is_prequantized and free_mib >= 2200:
+                            model = AutoModelForCausalLM.from_pretrained(
+                                model_id,
+                                device_map={"": 0},
+                            )
+                            self._device = "cuda"
+                            self._quantization = "nf4-4bit"
+                        elif self.settings.llm_quantization == "4bit" and free_mib >= 2400:
+                            compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                            bnb = BitsAndBytesConfig(
+                                load_in_4bit=True,
+                                bnb_4bit_quant_type="nf4",
+                                bnb_4bit_compute_dtype=compute_dtype,
+                                bnb_4bit_use_double_quant=True,
+                            )
+                            model = AutoModelForCausalLM.from_pretrained(
+                                model_id,
+                                quantization_config=bnb,
+                                device_map={"": 0},
+                            )
+                            self._device = "cuda"
+                            self._quantization = "nf4-4bit"
+                        elif free_mib >= 2400:
+                            bnb = BitsAndBytesConfig(load_in_8bit=True)
+                            model = AutoModelForCausalLM.from_pretrained(
+                                model_id,
+                                quantization_config=bnb,
+                                device_map={"": 0},
+                            )
+                            self._device = "cuda"
+                            self._quantization = "int8"
+                        else:
+                            logger.warning("Low GPU VRAM (%.0f MiB); loading LLM on CPU.", free_mib)
+                            model = AutoModelForCausalLM.from_pretrained(
+                                model_id,
+                                dtype=torch.float32,
+                                device_map="cpu",
+                            )
+                            self._device = "cpu"
+                            self._quantization = "float32"
+                    else:
+                        model = AutoModelForCausalLM.from_pretrained(
+                            model_id,
+                            dtype=torch.float32,
+                            device_map="cpu",
+                        )
+                        self._device = "cpu"
+                        self._quantization = "float32"
 
-            model.eval()
-            self._model = model
-            self._tokenizer = tokenizer
-            self._load_error = None
-            logger.info(
-                "LLM '%s' ready in %.2fs (device=%s, quant=%s)",
-                model_id,
-                time.perf_counter() - started,
-                self._device,
-                self._quantization,
-            )
-            return self._model, self._tokenizer
+                    model.eval()
+                    self._model = model
+                    self._tokenizer = tokenizer
+                    self._active_model_id = model_id
+                    self._load_error = None
+                    logger.info(
+                        "LLM '%s' ready in %.2fs (device=%s, quant=%s)",
+                        model_id,
+                        time.perf_counter() - started,
+                        self._device,
+                        self._quantization,
+                    )
+                    return self._model, self._tokenizer
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("Failed to load LLM '%s' (%s); trying fallback if available.", model_id, exc)
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            self._load_error = str(last_exc) if last_exc else "Failed to load local LLM."
+            raise RuntimeError(self._load_error) from last_exc
 
     def _generate_json(self, system_prompt: str, user_prompt: str, max_new_tokens: int = 1200) -> dict | list | None:
         import torch
@@ -1202,11 +1480,19 @@ class LlmAnalysisEngine:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        prompt_text = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        try:
+            prompt_text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            prompt_text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         inputs = tokenizer([prompt_text], return_tensors="pt")
         target_device = "cuda:0" if self._device == "cuda" else "cpu"
         inputs = {k: v.to(target_device) for k, v in inputs.items()}
@@ -1225,6 +1511,7 @@ class LlmAnalysisEngine:
 
         generated = output_ids[0][inputs["input_ids"].shape[1] :]
         decoded = tokenizer.decode(generated, skip_special_tokens=True).strip()
+        decoded = THINK_BLOCK_RE.sub("", decoded).strip()
         return extract_json_payload(decoded)
 
     def _build_context_header(self, req: AnalysisJobCreateRequest, lang: str) -> str:
@@ -1257,6 +1544,8 @@ class LlmAnalysisEngine:
         chapters: list[ChapterItem] = []
         concept_graph: ConceptGraphNode | None = None
         quiz_questions: list[QuizQuestionItem] = []
+        polished_segments: list[AnalysisSegmentInput] = []
+        explanation: LectureExplanation | None = None
         summary_ar: str | None = None
         summary_en: str | None = None
         coach_report: StudentCoachReport | None = None
@@ -1297,11 +1586,138 @@ class LlmAnalysisEngine:
                     pct = min(94, 18 + int(((completed_steps + offset) / total_steps) * 74))
                     progress_cb(pct, stage)
 
-            # 1. Chapters + Summary (fast combined pass when both or chapters requested)
-            if segments and ("chapters" in tasks or "summary" in tasks):
+            # 0. Arabic/Bilingual ASR Proofreading & Accuracy Correction (Generative Error Correction)
+            if segments and "polish_transcript" in tasks:
+                _step_progress("polishing_transcript")
+                batch_size = 8
+                max_polish_segments = 48
+                to_polish = segments[:max_polish_segments]
+                remainder = segments[max_polish_segments:]
+                polished_acc: list[AnalysisSegmentInput] = []
+
+                topic_hint = " | ".join(
+                    p for p in (clean_str(req.title, 120), clean_str(req.subject, 80), clean_str(req.grade, 80)) if p
+                )
+
+                for b_start in range(0, len(to_polish), batch_size):
+                    batch = to_polish[b_start : b_start + batch_size]
+                    numbered_lines = "\n".join(
+                        f'[{i}] ({s.timestamp or format_seconds(s.start_seconds)}): {s.text}'
+                        for i, s in enumerate(batch, start=1)
+                    )
+                    if lang == "ar":
+                        polish_prompt = (
+                            (f"سياق الحصة (للمساعدة في تصحيح المصطلحات فقط): {topic_hint}\n\n" if topic_hint else "")
+                            + f'فقرات التفريغ الصوتي الخام (ASR):\n"""\n{numbered_lines}\n"""\n\n'
+                            "مهمتك: تصحيح أخطاء التفريغ الصوتي الإملائية والصوتية فقط بدقة عالية جداً لتحويل النص إلى تفريغ عربي سليم وواضح.\n"
+                            "أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                            '{"segments": [{"index": 1, "text": "<النص المصحّح للفقرة 1>"}]}\n\n'
+                            "قواعد صارمة:\n"
+                            "1. صحّح الكلمات العربية المسموعة خطأ صوتياً (مثل: سامو عليكم -> السلام عليكم، البلاستيده -> البلاستيدة، الهمزات والتاء المربوطة، الكلمات المقطوعة أو الملتصقة).\n"
+                            "2. أضف علامات الترقيم المناسبة (، . ؟ :) لجعل القراءة مريحة.\n"
+                            "3. اكتب المصطلحات العلمية والإنجليزية بدقة باللاتينية (مثل: ATP, DNA, NADPH, Python, Machine Learning, React) كما نُطقت.\n"
+                            "4. ممنوع حذف معلومات أو إضافة جمل جديدة غير موجودة في الكلام الأصلي، وحافظ على نفس عدد الفقرات وترقيمها بالضبط."
+                        )
+                    else:
+                        polish_prompt = (
+                            (f"Lecture context (terminology hint only): {topic_hint}\n\n" if topic_hint else "")
+                            + f'Raw ASR transcript segments:\n"""\n{numbered_lines}\n"""\n\n'
+                            "Fix ONLY ASR phonetic typos, spelling, casing of technical terms, and punctuation without adding or removing meaning.\n"
+                            'Return STRICTLY VALID JSON: {"segments": [{"index": 1, "text": "<corrected text>"}]}\n'
+                            "Keep the exact same number of segments and index numbering."
+                        )
+
+                    batch_tokens = min(self.settings.llm_max_new_tokens, max(900, sum(len(s.text) for s in batch) * 2))
+                    polish_payload = self._generate_json(system_prompt, polish_prompt, max_new_tokens=batch_tokens)
+                    polished_acc.extend(normalize_polished_batch(polish_payload, batch))
+
+                polished_segments = [*polished_acc, *remainder]
+                # Feed the cleaner, proofread transcript into every downstream task (explanation, mind map, quiz)!
+                segments = polished_segments
+                transcript_text = build_condensed_transcript(segments, max_chars=self.settings.llm_max_input_chars)
+                completed_steps += 1
+
+            # 1. Full AI Private-Tutor Lecture Explanation ("الشرح الذكي المفصّل للحصة")
+            if segments and "explanation" in tasks:
+                _step_progress("generating_explanation")
+                exp_max_tokens = min(self.settings.llm_max_new_tokens, 3200)
+                if lang == "ar":
+                    tutor_system = (
+                        "أنت معلم خصوصي عربي خبير ومتمكن في منصة متفوق (Motafawweq AI). "
+                        "مهمتك أن **تشرح المحاضرة أو الحصة للطالب شرحاً تعليمياً وافياً ومبسّطاً ومنظماً** بناءً على محتوى النص المفرّغ الفعلي فقط — "
+                        "وليس مجرد نسخ الكلام أو اختصاره في سطرين!\n"
+                        "قواعد صارمة:\n"
+                        "1. التزم 100% بالموضوعات والمفاهيم الواردة فعلياً في النص ولا تخترع مواد دراسية غير مذكورة.\n"
+                        "2. اكتب بلغة عربية فصحى سهلة وواضحة ومحببة للطالب، واشرح كل مصطلح إنجليزي بمعناه العربي المبسط.\n"
+                        "3. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
+                        "4. أخرج JSON object واحد صالح فقط بدون أي نص خارجه."
+                    )
+                    explain_prompt = (
+                        f"معلومات الحصة: {context_header}\n\n"
+                        f'النص الكامل المفرّغ للحصة (مصدرك الأساسي):\n"""\n{transcript_text}\n"""\n\n'
+                        "اشرح هذه الحصة للطالب بأسلوب معلم خبير بحيث يفهمها فهماً عميقاً دون الحاجة لإعادة سماعها كاملة.\n"
+                        "أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                        "{\n"
+                        '  "overviewAr": "<تمهيد شيّق وواضح في 2-3 جمل يشرح للطالب فكرة الحصة الأساسية وأهميتها>",\n'
+                        '  "overviewEn": "<Engaging 2-sentence English overview of the lecture>",\n'
+                        '  "sections": [\n'
+                        "    {\n"
+                        '      "titleAr": "<عنوان المحور الأول بوضوح>",\n'
+                        '      "titleEn": "<Section 1 title>",\n'
+                        '      "timestamp": "00:00",\n'
+                        '      "explanationAr": "<شرح تفصيلي ووافٍ لهذا المحور بأسلوب تعليمي سلس يشرح كيف ولماذا يعمل المفهوم خطوة بخطوة (3 إلى 6 جمل غنية بالشرح)>",\n'
+                        '      "explanationEn": "<Clear structured English explanation of this section>",\n'
+                        '      "keyPointsAr": ["<نقطة أساسية 1 للفهم>", "<نقطة أساسية 2>"],\n'
+                        '      "keyPointsEn": ["<Key point 1>", "<Key point 2>"],\n'
+                        '      "exampleOrAnalogyAr": "<مثال توضيحي أو تشبيه مقرب للفهم أو قانون/معادلة من الحصة>",\n'
+                        '      "exampleOrAnalogyEn": "<Clarifying example, analogy, or formula>"\n'
+                        "    }\n"
+                        "  ],\n"
+                        '  "keyTerms": [\n'
+                        '    {"termAr": "<المصطلح أو القانون>", "termEn": "<English term if any>", "meaningAr": "<معناه ببساطة ووضوح>", "meaningEn": "<Simple definition>"}\n'
+                        "  ],\n"
+                        '  "examTipsAr": ["<نقطة هامة جداً متوقعة في الامتحان أو فخ يقع فيه الطلاب>", "<نصيحة مراجعة 2>"],\n'
+                        '  "examTipsEn": ["<Important exam tip 1>"],\n'
+                        '  "takeawaySummaryAr": "<خلاصة سريعة مركزة لمراجعة الحصة كلها قبل الامتحان في 2-3 جمل>",\n'
+                        '  "takeawaySummaryEn": "<Concise quick revision wrap-up>"\n'
+                        "}\n"
+                        "قواعد: قسّم الحصة إلى 2 حتى 7 محاور شرح متسلسلة زمنياً حسب محتوى النص، واشرح كل محور بعمق ووضوح بدون اختصار مخلّ."
+                    )
+                else:
+                    tutor_system = (
+                        "You are an expert private tutor on Motafawweq AI. Your job is to TEACH and EXPLAIN "
+                        "the entire lecture clearly and thoroughly to a student based strictly on the provided transcript — "
+                        "not merely copy or compress it. Return STRICTLY VALID JSON only."
+                    )
+                    explain_prompt = (
+                        f"Lecture info: {context_header}\n\n"
+                        f'Full lecture transcript:\n"""\n{transcript_text}\n"""\n\n'
+                        "Explain this lecture thoroughly like a dedicated tutor so a student deeply understands every idea.\n"
+                        "Return STRICTLY VALID JSON with keys: overviewAr, overviewEn, sections (list of 2..7 objects with "
+                        "titleAr, titleEn, timestamp [MM:SS], explanationAr, explanationEn, keyPointsAr, keyPointsEn, "
+                        "exampleOrAnalogyAr, exampleOrAnalogyEn), keyTerms (list of termAr, termEn, meaningAr, meaningEn), "
+                        "examTipsAr, examTipsEn, takeawaySummaryAr, takeawaySummaryEn."
+                    )
+
+                exp_payload = self._generate_json(tutor_system, explain_prompt, max_new_tokens=exp_max_tokens)
+                explanation = normalize_lecture_explanation(
+                    exp_payload,
+                    segments,
+                    req.title,
+                    req.duration_seconds,
+                    lang,
+                )
+                if not summary_ar and explanation.overviewAr:
+                    summary_ar = clean_str(explanation.overviewAr, max_len=500)
+                if not summary_en and explanation.overviewEn:
+                    summary_en = clean_str(explanation.overviewEn, max_len=500)
+                completed_steps += 1
+
+            # 2. Chapters + Summary (fast combined pass when chapters requested, or summary if not already set by explanation)
+            want_chapters = "chapters" in tasks
+            want_summary = "summary" in tasks and not summary_ar
+            if segments and (want_chapters or want_summary):
                 _step_progress("generating_chapters")
-                want_chapters = "chapters" in tasks
-                want_summary = "summary" in tasks
                 target_chapters = min(8, max(1, min(len(segments), max(2, req.duration_seconds // 180 + 2))))
 
                 if lang == "ar":
@@ -1588,13 +2004,15 @@ class LlmAnalysisEngine:
 
         elapsed = round(time.perf_counter() - started, 2)
         return AnalysisResult(
-            model=self.settings.llm_model,
+            model=self._active_model_id or self.settings.llm_model,
             device=self._device,
             quantization=self._quantization,
             language=lang,
             processing_seconds=elapsed,
             summary_ar=summary_ar,
             summary_en=summary_en,
+            polished_segments=polished_segments,
+            explanation=explanation,
             chapters=chapters,
             concept_graph=concept_graph,
             concepts_count=count_tree_nodes(concept_graph),

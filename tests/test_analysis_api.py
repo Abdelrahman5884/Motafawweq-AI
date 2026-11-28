@@ -578,3 +578,91 @@ def test_normalize_concept_graph_expands_enumerated_types_from_description_into_
     assert len(wrapped.children) == 1
     assert wrapped.children[0].labelAr == "أنواع التعلم الآلي"
     assert [c.labelAr for c in wrapped.children[0].children] == ["التعلم تحت إشراف", "التعلم المعزز"]
+
+
+def test_polish_transcript_safety_guard_and_batch_normalization() -> None:
+    from app.services.llm_service import is_safe_polish_edit, normalize_polished_batch
+
+    # Valid Arabic ASR correction (typos + punctuation + Latin technical term) -> ACCEPTED
+    assert is_safe_polish_edit(
+        "سامو عليكم النهارده هنتكلم عن البلاستيده الخضرا وانتاج اي تي بي",
+        "السلام عليكم، النهاردة هنتكلم عن البلاستيدة الخضراء وإنتاج ATP.",
+    )
+    # Wildly off-topic hallucination -> REJECTED
+    assert not is_safe_polish_edit(
+        "قانون أوم يربط بين فرق الجهد وشدة التيار والمقاومة",
+        "تحدث الحرب العالمية الثانية في أوروبا عام 1939 بسبب عدة عوامل سياسية.",
+    )
+    # Severe truncation -> REJECTED
+    assert not is_safe_polish_edit(
+        "تحدث التفاعلات الضوئية في أغشية الثايلاكويد لإنتاج جزيئات الطاقة ATP و NADPH وتصاعد الأكسجين",
+        "تحدث التفاعلات.",
+    )
+
+    batch = [
+        AnalysisSegmentInput(start_seconds=0, end_seconds=18, timestamp="00:00", speaker="المعلم", text="اهلا بيكم فى درس البلاستيده الخضرا"),
+        AnalysisSegmentInput(start_seconds=18, end_seconds=36, timestamp="00:18", speaker="المعلم", text="قانون نيوتن التاني القوة بتساوي الكتلة في العجلة"),
+    ]
+    polished = normalize_polished_batch(
+        {
+            "segments": [
+                {"index": 1, "text": "أهلاً بكم في درس البلاستيدة الخضراء."},
+                {"index": 2, "text": "الطقس اليوم مشمس في الإسكندرية تماماً."},  # hallucination -> must keep original!
+            ]
+        },
+        batch,
+    )
+    assert len(polished) == 2
+    assert polished[0].text == "أهلاً بكم في درس البلاستيدة الخضراء."
+    assert polished[0].timestamp == "00:00"
+    assert polished[1].text == batch[1].text  # protected by anti-hallucination guard
+
+
+def test_normalize_lecture_explanation_rich_and_fallback() -> None:
+    from app.services.llm_service import normalize_lecture_explanation
+
+    segs = [
+        AnalysisSegmentInput(start_seconds=0, end_seconds=40, timestamp="00:00", text="البناء الضوئي يتم في البلاستيدة الخضراء عبر التفاعلات الضوئية واللاضوئية."),
+        AnalysisSegmentInput(start_seconds=40, end_seconds=80, timestamp="00:40", text="دورة كالفن تحدث في الستروما لتثبيت CO2 وإنتاج الجلوكوز."),
+    ]
+    exp = normalize_lecture_explanation(
+        {
+            "overviewAr": "تشرح هذه الحصة آلية البناء الضوئي في النبات خطوة بخطوة.",
+            "sections": [
+                {
+                    "titleAr": "التفاعلات الضوئية في الثايلاكويد",
+                    "timestamp": "00:00",
+                    "explanationAr": "تمتص جزيئات الكلوروفيل طاقة الضوء لتحويلها إلى طاقة كيميائية مخزنة في ATP و NADPH.",
+                    "keyPointsAr": ["تحدث في أغشية الثايلاكويد", "تنتج ATP و NADPH وأكسجين"],
+                    "exampleOrAnalogyAr": "تشبه الألواح الشمسية التي تحوّل ضوء الشمس إلى كهرباء جاهزة للاستخدام.",
+                },
+                {
+                    "titleAr": "التفاعلات اللاضوئية (دورة كالفن)",
+                    "timestamp": "00:40",
+                    "explanationAr": "تستخدم طاقة ATP و NADPH لتثبيت غاز ثاني أكسيد الكربون وبناء سكر الجلوكوز.",
+                    "keyPointsAr": ["تحدث في الستروما", "تنتج سكر الجلوكوز"],
+                },
+            ],
+            "keyTerms": [
+                {"termAr": "الثايلاكويد", "termEn": "Thylakoid", "meaningAr": "أغشية داخل البلاستيدة تحتوي على الكلوروفيل."},
+            ],
+            "examTipsAr": ["فرق جيداً بين موقع التفاعلات الضوئية (الثايلاكويد) ودورة كالفن (الستروما)."],
+            "takeawaySummaryAr": "الضوء يُشحن في الثايلاكويد (ATP/NADPH) ثم يُستخدم في الستروما لبناء الجلوكوز.",
+        },
+        segs,
+        "البناء الضوئي",
+        80,
+        "ar",
+    )
+    assert len(exp.sections) == 2
+    assert exp.sections[0].timestamp == "00:00"
+    assert exp.sections[1].startSeconds == 40
+    assert "الألواح الشمسية" in (exp.sections[0].exampleOrAnalogyAr or "")
+    assert len(exp.keyTerms) == 1
+    assert exp.keyTerms[0].termEn == "Thylakoid"
+    assert len(exp.examTipsAr) == 1
+
+    # Grounded deterministic fallback when LLM returns None
+    fb = normalize_lecture_explanation(None, segs, "البناء الضوئي", 80, "ar")
+    assert len(fb.sections) >= 1
+    assert "البناء الضوئي" in fb.overviewAr

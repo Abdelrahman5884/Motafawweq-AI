@@ -8,6 +8,7 @@ $dRuntime = "D:\Motafawweq-ai-runtime"
 if (Test-Path "$dRuntime\venv\Scripts\python.exe") {
     $pythonExe = "$dRuntime\venv\Scripts\python.exe"
     $env:HF_HOME = "$dRuntime\hf-cache"
+    $env:HF_HUB_DISABLE_XET = "1"
     $env:AI_TEMP_DIR = "$dRuntime\temp"
     $env:OCR_MODEL_DIR = "$dRuntime\ocr-models"
     $env:TEMP = "$dRuntime\temp"
