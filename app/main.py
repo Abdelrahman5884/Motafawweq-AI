@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from app.core.config import get_settings
 from app.core.cuda_env import configure_runtime_paths
 from app.routers import analysis, health, stt
+from app.services.ai_cache import get_ai_cache
 from app.services.cloud_router import get_cloud_router
 from app.services.llm_service import get_analysis_job_manager
 from app.services.stt_service import get_stt_engine, get_stt_job_manager
@@ -28,12 +29,16 @@ async def lifespan(_app: FastAPI):
     configure_runtime_paths(hf_home=settings.hf_home, temp_dir=settings.ai_temp_dir)
     engine = get_stt_engine()
     cloud_router = get_cloud_router()
+    cache = get_ai_cache()
 
     if cloud_router.is_active:
+        snap = cloud_router.health_snapshot()
         logger.info(
-            "Motafawweq AI v3.1 ready — Free Cloud Router active: %s (order=%s, local_fallback=%s).",
-            cloud_router.configured_providers(),
-            settings.cloud_provider_list,
+            "Motafawweq AI v3.2 ready — High-Scale Free Cloud Router active: %s (keys=%d, concurrency=%d, cache=%s, local_fallback=%s).",
+            snap["configured_providers"],
+            snap["total_configured_keys"],
+            snap["concurrency"],
+            cache.enabled,
             settings.gemini_allow_local_fallback,
         )
     elif settings.stt_preload_on_startup:
@@ -53,8 +58,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Motafawweq AI Service",
-    version="3.1.0",
-    description="Zero-Cost Multi-Provider Open-Source Cloud AI Router (Gemini Free + Groq Open-Source + OpenRouter Free) with Local Offline GPU/CPU Fallback.",
+    version="3.2.0",
+    description="High-Scale Zero-Cost Multi-Provider Open-Source Cloud AI Router (Gemini + Groq + OpenRouter + Cerebras + NVIDIA NIM) with Multi-Key Rotation, SHA-256 Deduplication Cache & Local Offline GPU/CPU Fallback.",
     lifespan=lifespan,
 )
 

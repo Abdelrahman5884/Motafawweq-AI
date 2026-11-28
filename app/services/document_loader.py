@@ -183,19 +183,29 @@ def _get_ocr_reader():
 def _extract_image_chunks(file_path: Path, max_chars: int) -> list[str]:
     """Extract Arabic + English text from whiteboard/notebook/slide images.
 
-    Uses the Free Multi-Provider Cloud Vision Router first (Gemini Vision -> Groq Multimodal -> OpenRouter Free)
-    to read cursive Arabic handwriting, formulas & diagrams at NotebookLM quality, with CPU EasyOCR fallback.
+    Uses SHA-256 content cache first (0 tokens on repeat uploads), then routes across
+    Gemini Vision -> Groq Multimodal -> OpenRouter Free -> NVIDIA Vision, with CPU EasyOCR fallback.
     """
     settings = get_settings()
     if settings.use_cloud:
         try:
+            from app.services.ai_cache import get_ai_cache, hash_file
             from app.services.cloud_router import CloudAiRouter, get_cloud_router
 
             router = get_cloud_router() if settings is get_settings() else CloudAiRouter(settings)
             if router.configured_providers():
+                cache = get_ai_cache()
+                img_hash = hash_file(file_path)
+                cached_text = cache.get("vision_ocr", img_hash)
+                if isinstance(cached_text, str) and cached_text.strip():
+                    paragraphs = [p.strip() for p in cached_text.split("\n") if p.strip()]
+                    return _chunk_paragraphs(paragraphs, max_chars=max_chars, target_chunk_size=750)
+
                 raw_vision, _model_lbl, _provider = router.extract_visual_text(file_path)
                 vision_text = _clean_doc_text(raw_vision)
                 if vision_text:
+                    # Estimate ~1,200 vision tokens + output tokens saved on every repeat upload
+                    cache.set("vision_ocr", img_hash, vision_text, estimated_tokens=1500 + len(vision_text) // 3)
                     paragraphs = [p.strip() for p in vision_text.split("\n") if p.strip()]
                     return _chunk_paragraphs(paragraphs, max_chars=max_chars, target_chunk_size=750)
         except Exception as exc:

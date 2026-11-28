@@ -1621,7 +1621,30 @@ class LlmAnalysisEngine:
                 "4. Output STRICTLY VALID JSON only, with no prose or markdown outside JSON."
             )
 
-        # Acquire GPU slot ONLY when running locally; Cloud Free Router (Gemini/Groq/OpenRouter) uses 0 MB GPU VRAM!
+        # Persistent SHA-256 Deduplication Cache: repeat requests for identical lesson/photo/mistakes use 0 tokens!
+        from app.services.ai_cache import get_ai_cache, hash_text_key
+
+        ai_cache = get_ai_cache() if self.settings is get_settings() else None
+        cache_key = hash_text_key(
+            sorted(tasks),
+            lang,
+            int(req.quiz_count or self.settings.llm_default_quiz_count),
+            transcript_text,
+            mistakes_text,
+        )
+        if ai_cache is not None and ai_cache.enabled and self.settings.use_cloud:
+            cached_result = ai_cache.get("analysis", cache_key)
+            if isinstance(cached_result, dict):
+                try:
+                    if progress_cb:
+                        progress_cb(99, "post_processing")
+                    hydrated = AnalysisResult.model_validate(cached_result)
+                    hydrated.processing_seconds = round(time.perf_counter() - started, 3)
+                    return hydrated
+                except Exception:
+                    pass
+
+        # Acquire GPU slot ONLY when running locally; Cloud Free Router (5 providers + multi-key pool) uses 0 MB GPU VRAM!
         from app.services.cloud_router import CloudAiRouter, get_cloud_router
 
         cloud_router = (
@@ -1629,23 +1652,26 @@ class LlmAnalysisEngine:
             if self.settings is get_settings()
             else CloudAiRouter(self.settings)
         )
-        strict_cloud = self.settings.ai_provider in ("cloud", "gemini", "groq", "openrouter")
+        strict_cloud = self.settings.ai_provider in ("cloud", "gemini", "groq", "openrouter", "cerebras", "nvidia")
         if strict_cloud and not cloud_router.configured_providers():
             raise RuntimeError(
                 f"AI_PROVIDER={self.settings.ai_provider} requires at least one cloud API key "
-                "(GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY) in Motafawweq-ai/.env."
+                "(GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, CEREBRAS_API_KEY, or NVIDIA_API_KEY) "
+                "in Motafawweq-ai/.env."
             )
 
         use_cloud_router = cloud_router.is_active
         configured_cloud = cloud_router.configured_providers()
         primary_cloud_name = configured_cloud[0] if configured_cloud else "gemini"
         if use_cloud_router:
-            if primary_cloud_name == "groq":
-                active_model_label = f"Groq ({self.settings.groq_model})"
-            elif primary_cloud_name == "openrouter":
-                active_model_label = f"OpenRouter ({self.settings.openrouter_model})"
-            else:
-                active_model_label = f"Gemini ({self.settings.gemini_model})"
+            model_by_provider = {
+                "gemini": f"Gemini ({self.settings.gemini_model})",
+                "groq": f"Groq ({self.settings.groq_model})",
+                "openrouter": f"OpenRouter ({self.settings.openrouter_model})",
+                "cerebras": f"Cerebras ({self.settings.cerebras_model})",
+                "nvidia": f"NVIDIA NIM ({self.settings.nvidia_model})",
+            }
+            active_model_label = model_by_provider.get(primary_cloud_name, f"Gemini ({self.settings.gemini_model})")
         else:
             active_model_label = self.settings.llm_model
         active_device_label = "cloud" if use_cloud_router else self._device
@@ -1839,10 +1865,22 @@ class LlmAnalysisEngine:
                     summary_ar = clean_str(explanation.overviewAr, max_len=500)
                 if not summary_en and explanation.overviewEn:
                     summary_en = clean_str(explanation.overviewEn, max_len=500)
+                # Multi-Task Prompt Fusion: derive Chapters FREE from Explanation sections (saves 1 full API call + transcript tokens!)
+                if "chapters" in tasks and not chapters and explanation.sections:
+                    chapters = [
+                        ChapterItem(
+                            id=f"ch-{idx + 1}",
+                            title_ar=sec.titleAr,
+                            title_en=sec.titleEn or sec.titleAr,
+                            start_seconds=sec.startSeconds,
+                            timestamp=sec.timestamp,
+                        )
+                        for idx, sec in enumerate(explanation.sections[:12])
+                    ]
                 completed_steps += 1
 
-            # 2. Chapters + Summary (fast combined pass when chapters requested, or summary if not already set by explanation)
-            want_chapters = "chapters" in tasks
+            # 2. Chapters + Summary (only runs if not already fused/derived from AI Tutor Explanation!)
+            want_chapters = "chapters" in tasks and not chapters
             want_summary = "summary" in tasks and not summary_ar
             if segments and (want_chapters or want_summary):
                 _step_progress("generating_chapters")
@@ -2133,7 +2171,7 @@ class LlmAnalysisEngine:
             progress_cb(97, "post_processing")
 
         elapsed = round(time.perf_counter() - started, 2)
-        return AnalysisResult(
+        result = AnalysisResult(
             model=active_model_label,
             device=active_device_label,
             quantization=active_quant_label,
@@ -2150,6 +2188,13 @@ class LlmAnalysisEngine:
             extracted_segments=segments if req.raw_text else [],
             coach_report=coach_report,
         )
+        if ai_cache is not None and ai_cache.enabled and active_device_label == "cloud":
+            est_tokens = max(
+                1000,
+                (len(transcript_text) + len(mistakes_text)) // 2 * max(1, len(tasks)) + 2000,
+            )
+            ai_cache.set("analysis", cache_key, result.model_dump(mode="json"), estimated_tokens=est_tokens)
+        return result
 
 
 @dataclass
@@ -2186,7 +2231,8 @@ class AnalysisJobManager:
         self.settings = settings or get_settings()
         self._jobs: dict[str, _AnalysisJobState] = {}
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ai-llm-worker")
+        workers = max(1, min(8, int(self.settings.ai_cloud_concurrency))) if self.settings.use_cloud else 1
+        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ai-llm-worker")
 
     def _evict_expired(self) -> None:
         cutoff = time.time() - self.settings.ai_job_ttl_seconds

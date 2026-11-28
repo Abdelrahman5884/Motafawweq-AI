@@ -33,21 +33,20 @@ class Settings(BaseSettings):
         alias="AI_INTERNAL_SECRET",
     )
 
-    # ─── Cloud-First Free Multi-Provider Router (Gemini Free + Groq Open-Source Free + OpenRouter Free) ───
-    # "auto": routes across all configured free cloud providers (CLOUD_PROVIDER_ORDER), then local GPU/CPU fallback
-    # "cloud": strictly use configured cloud providers (fails clearly if none configured)
-    # "gemini" / "groq" / "openrouter": pin a single cloud provider
-    # "local": strictly use local GPU/CPU models offline (QwenCleo-ASR + Whisper + Qwen2.5-3B + EasyOCR)
-    ai_provider: Literal["auto", "cloud", "gemini", "groq", "openrouter", "local"] = Field(
+    # ─── Cloud-First Free Multi-Provider Router (Gemini + Groq + OpenRouter + Cerebras + NVIDIA NIM) ───
+    # Supports comma-separated Multi-Key Pools (*_API_KEYS) per provider for multi-million-token throughput!
+    ai_provider: Literal["auto", "cloud", "gemini", "groq", "openrouter", "cerebras", "nvidia", "local"] = Field(
         default="auto", alias="AI_PROVIDER"
     )
     cloud_provider_order: str = Field(
-        default="gemini,groq,openrouter",
+        default="gemini,groq,openrouter,cerebras,nvidia",
         alias="CLOUD_PROVIDER_ORDER",
     )
+    ai_cloud_concurrency: int = Field(default=4, alias="AI_CLOUD_CONCURRENCY")
 
     # 1. Google Gemini Free Tier (+ Google AI Studio hosted Open-Source Gemma 4 31B fallback)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    gemini_api_keys: str = Field(default="", alias="GEMINI_API_KEYS")
     gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
     gemini_pro_model: str = Field(default="gemini-2.5-pro", alias="GEMINI_PRO_MODEL")
     gemini_stt_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_STT_MODEL")
@@ -62,6 +61,7 @@ class Settings(BaseSettings):
 
     # 2. Groq Free Tier (Open-Source Llama 3.3 70B / Qwen3 Multimodal / Whisper-v3-Turbo LPU — $0, no card)
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    groq_api_keys: str = Field(default="", alias="GROQ_API_KEYS")
     groq_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="GROQ_BASE_URL")
     groq_model: str = Field(default="llama-3.3-70b-versatile", alias="GROQ_MODEL")
     groq_vision_model: str = Field(default="qwen/qwen3.8-27b", alias="GROQ_VISION_MODEL")
@@ -77,6 +77,7 @@ class Settings(BaseSettings):
 
     # 3. OpenRouter Free Tier (20+ Open-Source :free Models — auto-routed via openrouter/free — $0, no card)
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
+    openrouter_api_keys: str = Field(default="", alias="OPENROUTER_API_KEYS")
     openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL")
     openrouter_model: str = Field(default="openrouter/free", alias="OPENROUTER_MODEL")
     openrouter_vision_model: str = Field(default="openrouter/free", alias="OPENROUTER_VISION_MODEL")
@@ -87,6 +88,42 @@ class Settings(BaseSettings):
     openrouter_vision_fallback_models: str = Field(
         default="openrouter/free,google/gemma-3-27b-it:free",
         alias="OPENROUTER_VISION_FALLBACK_MODELS",
+    )
+
+    # 4. Cerebras Free / High-Speed Open-Source Inference (optional: https://cloud.cerebras.ai)
+    cerebras_api_key: str = Field(default="", alias="CEREBRAS_API_KEY")
+    cerebras_api_keys: str = Field(default="", alias="CEREBRAS_API_KEYS")
+    cerebras_base_url: str = Field(default="https://api.cerebras.ai/v1", alias="CEREBRAS_BASE_URL")
+    cerebras_model: str = Field(default="llama-3.3-70b", alias="CEREBRAS_MODEL")
+    cerebras_fallback_models: str = Field(
+        default="llama-3.3-70b,qwen-3-32b,llama3.1-8b",
+        alias="CEREBRAS_FALLBACK_MODELS",
+    )
+
+    # 5. NVIDIA NIM Developer Free Credits (optional: https://build.nvidia.com)
+    nvidia_api_key: str = Field(default="", alias="NVIDIA_API_KEY")
+    nvidia_api_keys: str = Field(default="", alias="NVIDIA_API_KEYS")
+    nvidia_base_url: str = Field(default="https://integrate.api.nvidia.com/v1", alias="NVIDIA_BASE_URL")
+    nvidia_model: str = Field(default="meta/llama-3.3-70b-instruct", alias="NVIDIA_MODEL")
+    nvidia_vision_model: str = Field(default="meta/llama-3.2-90b-vision-instruct", alias="NVIDIA_VISION_MODEL")
+    nvidia_fallback_models: str = Field(
+        default="meta/llama-3.3-70b-instruct,qwen/qwen2.5-72b-instruct,google/gemma-3-27b-it",
+        alias="NVIDIA_FALLBACK_MODELS",
+    )
+    nvidia_vision_fallback_models: str = Field(
+        default="meta/llama-3.2-90b-vision-instruct,google/gemma-3-27b-it",
+        alias="NVIDIA_VISION_FALLBACK_MODELS",
+    )
+
+    # ─── Persistent SHA-256 Deduplication Cache (0 Tokens on Repeat Lessons/Images) ───
+    ai_cache_enabled: bool = Field(default=True, alias="AI_CACHE_ENABLED")
+    ai_cache_ttl_seconds: int = Field(default=2592000, alias="AI_CACHE_TTL_SECONDS")  # 30 days
+    ai_cache_max_entries: int = Field(default=5000, alias="AI_CACHE_MAX_ENTRIES")
+    ai_cache_dir: str = Field(
+        default_factory=lambda: _default_runtime_subdir(
+            "cache", str(Path(tempfile.gettempdir()) / "motafawweq-ai-cache")
+        ),
+        alias="AI_CACHE_DIR",
     )
 
     # ─── Local Offline Fallback: Speech-to-Text Dual-Engine Settings ───
@@ -139,25 +176,70 @@ class Settings(BaseSettings):
     def max_upload_bytes(self) -> int:
         return max(1, self.ai_max_upload_mb) * 1024 * 1024
 
+    @staticmethod
+    def _merge_key_pool(single_key: str, multi_keys: str) -> list[str]:
+        pool: list[str] = []
+        if single_key and single_key.strip():
+            pool.append(single_key.strip())
+        for item in (multi_keys or "").split(","):
+            k = item.strip()
+            if k:
+                pool.append(k)
+        return list(dict.fromkeys(pool))
+
+    @property
+    def gemini_key_pool(self) -> list[str]:
+        return self._merge_key_pool(self.gemini_api_key, self.gemini_api_keys)
+
+    @property
+    def groq_key_pool(self) -> list[str]:
+        return self._merge_key_pool(self.groq_api_key, self.groq_api_keys)
+
+    @property
+    def openrouter_key_pool(self) -> list[str]:
+        return self._merge_key_pool(self.openrouter_api_key, self.openrouter_api_keys)
+
+    @property
+    def cerebras_key_pool(self) -> list[str]:
+        return self._merge_key_pool(self.cerebras_api_key, self.cerebras_api_keys)
+
+    @property
+    def nvidia_key_pool(self) -> list[str]:
+        return self._merge_key_pool(self.nvidia_api_key, self.nvidia_api_keys)
+
     @property
     def has_gemini_key(self) -> bool:
-        return bool(self.gemini_api_key and self.gemini_api_key.strip())
+        return len(self.gemini_key_pool) > 0
 
     @property
     def has_groq_key(self) -> bool:
-        return bool(self.groq_api_key and self.groq_api_key.strip())
+        return len(self.groq_key_pool) > 0
 
     @property
     def has_openrouter_key(self) -> bool:
-        return bool(self.openrouter_api_key and self.openrouter_api_key.strip())
+        return len(self.openrouter_key_pool) > 0
+
+    @property
+    def has_cerebras_key(self) -> bool:
+        return len(self.cerebras_key_pool) > 0
+
+    @property
+    def has_nvidia_key(self) -> bool:
+        return len(self.nvidia_key_pool) > 0
 
     @property
     def has_any_cloud_key(self) -> bool:
-        return self.has_gemini_key or self.has_groq_key or self.has_openrouter_key
+        return (
+            self.has_gemini_key
+            or self.has_groq_key
+            or self.has_openrouter_key
+            or self.has_cerebras_key
+            or self.has_nvidia_key
+        )
 
     @property
     def use_gemini(self) -> bool:
-        if self.ai_provider in ("local", "groq", "openrouter"):
+        if self.ai_provider in ("local", "groq", "openrouter", "cerebras", "nvidia"):
             return False
         if self.ai_provider == "gemini":
             return True
@@ -167,21 +249,21 @@ class Settings(BaseSettings):
     def use_cloud(self) -> bool:
         if self.ai_provider == "local":
             return False
-        if self.ai_provider in ("cloud", "gemini", "groq", "openrouter"):
+        if self.ai_provider in ("cloud", "gemini", "groq", "openrouter", "cerebras", "nvidia"):
             return True
         return self.has_any_cloud_key
 
     @property
     def cloud_provider_list(self) -> list[str]:
-        if self.ai_provider in ("gemini", "groq", "openrouter"):
+        all_providers = ("gemini", "groq", "openrouter", "cerebras", "nvidia")
+        if self.ai_provider in all_providers:
             return [self.ai_provider]
-        allowed = ("gemini", "groq", "openrouter")
         parsed = [
             p.strip().lower()
             for p in (self.cloud_provider_order or "").split(",")
-            if p.strip().lower() in allowed
+            if p.strip().lower() in all_providers
         ]
-        return list(dict.fromkeys(parsed or list(allowed)))
+        return list(dict.fromkeys(parsed or list(all_providers)))
 
     @property
     def configured_cloud_providers(self) -> list[str]:
@@ -189,11 +271,15 @@ class Settings(BaseSettings):
             "gemini": self.has_gemini_key,
             "groq": self.has_groq_key,
             "openrouter": self.has_openrouter_key,
+            "cerebras": self.has_cerebras_key,
+            "nvidia": self.has_nvidia_key,
         }
         return [p for p in self.cloud_provider_list if flags.get(p, False)]
 
     @property
-    def active_provider_name(self) -> Literal["cloud_router", "gemini", "groq", "openrouter", "local"]:
+    def active_provider_name(
+        self,
+    ) -> Literal["cloud_router", "gemini", "groq", "openrouter", "cerebras", "nvidia", "local"]:
         if not self.use_cloud:
             return "local"
         configured = self.configured_cloud_providers
@@ -222,6 +308,18 @@ class Settings(BaseSettings):
     @property
     def openrouter_vision_fallback_list(self) -> list[str]:
         return [m.strip() for m in (self.openrouter_vision_fallback_models or "").split(",") if m.strip()]
+
+    @property
+    def cerebras_fallback_list(self) -> list[str]:
+        return [m.strip() for m in (self.cerebras_fallback_models or "").split(",") if m.strip()]
+
+    @property
+    def nvidia_fallback_list(self) -> list[str]:
+        return [m.strip() for m in (self.nvidia_fallback_models or "").split(",") if m.strip()]
+
+    @property
+    def nvidia_vision_fallback_list(self) -> list[str]:
+        return [m.strip() for m in (self.nvidia_vision_fallback_models or "").split(",") if m.strip()]
 
 
 @lru_cache

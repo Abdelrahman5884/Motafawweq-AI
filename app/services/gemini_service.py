@@ -167,17 +167,24 @@ class GeminiMultimodalClient:
         self.settings = settings or get_settings()
         self._lock = threading.Lock()
         self._client = None
+        self._clients_by_key: dict[str, object] = {}
+        self._key_cooldown_until: dict[str, float] = {}
+        self._key_rr_cursor: int = 0
         self._discovered_flash_model: str | None = None
         self._last_used_model: str | None = None
         self._last_error: str | None = None
 
     @property
+    def key_pool(self) -> list[str]:
+        return self.settings.gemini_key_pool
+
+    @property
     def is_configured(self) -> bool:
-        return self.settings.has_gemini_key
+        return len(self.key_pool) > 0
 
     @property
     def is_active(self) -> bool:
-        return self.settings.use_gemini and self.settings.has_gemini_key
+        return self.settings.use_gemini and self.is_configured
 
     @property
     def last_used_model(self) -> str | None:
@@ -187,27 +194,46 @@ class GeminiMultimodalClient:
     def last_error(self) -> str | None:
         return self._last_error
 
-    def _get_client(self):
-        if not self.settings.has_gemini_key:
+    def _ordered_keys(self) -> list[str]:
+        keys = self.key_pool
+        if not keys:
             raise RuntimeError(
                 "GEMINI_API_KEY is not configured in Motafawweq-ai/.env. "
                 "Get a free API key at https://aistudio.google.com/apikey."
             )
-        if self._client is not None:
-            return self._client
+        now = time.time()
         with self._lock:
-            if self._client is not None:
-                return self._client
+            start = self._key_rr_cursor % len(keys)
+            self._key_rr_cursor += 1
+            rotated = keys[start:] + keys[:start]
+            ready = [k for k in rotated if self._key_cooldown_until.get(k, 0.0) <= now]
+            cooling = [k for k in rotated if self._key_cooldown_until.get(k, 0.0) > now]
+        return ready + cooling
+
+    def _get_client_for_key(self, api_key: str):
+        cached = self._clients_by_key.get(api_key)
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self._clients_by_key.get(api_key)
+            if cached is not None:
+                return cached
             from google import genai
             from google.genai import types
 
             # google-genai>=3.x defaults to v1 where system_instruction & structured outputs are rejected;
             # pin v1beta explicitly so system_instruction, response_mime_type & multimodal Parts work reliably.
-            self._client = genai.Client(
-                api_key=self.settings.gemini_api_key.strip(),
+            client = genai.Client(
+                api_key=api_key,
                 http_options=types.HttpOptions(api_version="v1beta"),
             )
+            self._clients_by_key[api_key] = client
+            return client
+
+    def _get_client(self):
+        if self._client is not None:
             return self._client
+        return self._get_client_for_key(self._ordered_keys()[0])
 
     def _discover_available_flash_model(self, client) -> str | None:
         """Dynamically query Gemini API for the newest stable available Flash model if static aliases rotate."""
@@ -269,7 +295,6 @@ class GeminiMultimodalClient:
         """Invoke Gemini `generate_content` with automatic retries on transient errors and model fallback."""
         from google.genai import types
 
-        client = self._get_client()
         candidates = self._candidate_models(preferred_model, prefer_pro=prefer_pro)
         base_config_kwargs: dict = {
             "system_instruction": system_instruction,
@@ -282,52 +307,64 @@ class GeminiMultimodalClient:
         if response_mime_type:
             base_config_kwargs["response_mime_type"] = response_mime_type
 
+        # Support multi-key pool rotation (when GEMINI_API_KEYS has multiple keys) AND preserve mocked `_client`
+        key_sequence: list[str | None] = [None] if self._client is not None else list(self._ordered_keys())
         last_exc: Exception | None = None
-        tried: set[str] = set()
-        idx = 0
 
-        while idx < len(candidates):
-            model_name = candidates[idx]
-            idx += 1
-            if model_name in tried:
-                continue
-            tried.add(model_name)
+        for active_key in key_sequence:
+            client = self._client if active_key is None else self._get_client_for_key(active_key)
+            tried: set[str] = set()
+            idx = 0
 
-            # Disable hidden thinking scratchpad on Flash models so they respond 5x faster
-            # and never waste output token budget before closing structured JSON objects.
-            per_model_kwargs = dict(base_config_kwargs)
-            if "flash" in model_name.lower() and hasattr(types, "ThinkingConfig"):
-                per_model_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-            gen_config = types.GenerateContentConfig(**per_model_kwargs)
+            while idx < len(candidates):
+                model_name = candidates[idx]
+                idx += 1
+                if model_name in tried:
+                    continue
+                tried.add(model_name)
 
-            for attempt in range(2):
-                try:
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=gen_config,
-                    )
-                    text = (getattr(resp, "text", None) or "").strip()
-                    if not text:
-                        raise RuntimeError(f"Gemini model '{model_name}' returned an empty response.")
-                    self._last_used_model = model_name
-                    self._last_error = None
-                    return text, model_name
-                except Exception as exc:
-                    last_exc = exc
-                    self._last_error = str(exc)
-                    if _is_model_not_found_error(exc):
-                        logger.warning("Gemini model '%s' unavailable (%s); trying fallback model.", model_name, exc)
-                        discovered = self._discover_available_flash_model(client)
-                        if discovered and discovered not in tried and discovered not in candidates:
-                            candidates.append(discovered)
+                # Disable hidden thinking scratchpad on Flash models so they respond 5x faster
+                # and never waste output token budget before closing structured JSON objects.
+                per_model_kwargs = dict(base_config_kwargs)
+                if "flash" in model_name.lower() and hasattr(types, "ThinkingConfig"):
+                    per_model_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                gen_config = types.GenerateContentConfig(**per_model_kwargs)
+
+                for attempt in range(2):
+                    try:
+                        resp = client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                            config=gen_config,
+                        )
+                        text = (getattr(resp, "text", None) or "").strip()
+                        if not text:
+                            raise RuntimeError(f"Gemini model '{model_name}' returned an empty response.")
+                        self._last_used_model = model_name
+                        self._last_error = None
+                        return text, model_name
+                    except Exception as exc:
+                        last_exc = exc
+                        self._last_error = str(exc)
+                        if _is_model_not_found_error(exc):
+                            logger.warning("Gemini model '%s' unavailable (%s); trying fallback model.", model_name, exc)
+                            discovered = self._discover_available_flash_model(client)
+                            if discovered and discovered not in tried and discovered not in candidates:
+                                candidates.append(discovered)
+                            break
+                        if _is_transient_error(exc):
+                            low_err = str(exc).lower()
+                            if active_key is not None and ("429" in low_err or "resource_exhausted" in low_err):
+                                cooldown_s = 300.0 if ("per day" in low_err or "limit: 0" in low_err) else 60.0
+                                with self._lock:
+                                    self._key_cooldown_until[active_key] = time.time() + cooldown_s
+                            if attempt == 0 and "limit: 0" not in low_err and len(key_sequence) == 1:
+                                logger.warning("Gemini transient error on '%s' (%s); retrying in 2.5s...", model_name, exc)
+                                time.sleep(2.5)
+                                continue
+                            break
+                        logger.warning("Gemini call failed on '%s': %s", model_name, exc)
                         break
-                    if _is_transient_error(exc) and attempt == 0 and "limit: 0" not in str(exc).lower():
-                        logger.warning("Gemini transient error on '%s' (%s); retrying in 2.5s...", model_name, exc)
-                        time.sleep(2.5)
-                        continue
-                    logger.warning("Gemini call failed on '%s': %s", model_name, exc)
-                    break
 
         raise RuntimeError(f"Gemini API request failed: {last_exc}") from last_exc
 

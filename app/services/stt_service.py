@@ -831,15 +831,28 @@ class HybridSttEngine:
             strict_cloud = self.settings.ai_provider in ("cloud", "gemini", "groq")
             if stt_cloud_providers:
                 try:
+                    from app.services.ai_cache import get_ai_cache, hash_file, hash_text_key
+
+                    cache = get_ai_cache()
+                    audio_key = hash_text_key(hash_file(file_path), (language or "auto").lower(), speaker or "")
+                    cached_stt = cache.get("stt", audio_key)
+                    if isinstance(cached_stt, dict):
+                        if progress_cb:
+                            progress_cb(98, "post_processing", cached_stt.get("detected_language"), None, len(cached_stt.get("segments") or []), cached_stt.get("duration_seconds"))
+                        return TranscribeResult.model_validate(cached_stt)
+
                     if progress_cb:
                         progress_cb(10, "loading_model", language, None, 0, None)
-                    return router.transcribe_audio_file(
+                    res = router.transcribe_audio_file(
                         file_path,
                         language=language,
                         speaker=speaker,
                         context=context,
                         progress_cb=progress_cb,
                     )
+                    est_tokens = max(500, res.duration_seconds * 35 + len(res.full_text) // 3)
+                    cache.set("stt", audio_key, res.model_dump(mode="json"), estimated_tokens=est_tokens)
+                    return res
                 except Exception as exc:
                     if strict_cloud and not self.settings.gemini_allow_local_fallback:
                         raise
@@ -921,7 +934,8 @@ class SttJobManager:
         self.settings = settings or get_settings()
         self._jobs: dict[str, _JobState] = {}
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="motafawweq-stt")
+        workers = max(2, min(8, int(self.settings.ai_cloud_concurrency)))
+        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="motafawweq-stt")
 
     def _prune_expired(self) -> None:
         cutoff = time.time() - self.settings.ai_job_ttl_seconds

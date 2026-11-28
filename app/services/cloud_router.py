@@ -1,20 +1,23 @@
-"""Zero-Cost Multi-Provider Open-Source Cloud AI Router (Gemini Free + Groq Free + OpenRouter Free).
+"""High-Scale Zero-Cost Multi-Provider Open-Source Cloud AI Router (v3.2).
 
-Routes every AI capability (Structured JSON LLM, Vision OCR, and Audio STT) across configured
-zero-cost cloud providers with automatic failover and rate-limit cooldowns:
+Routes every AI capability (Structured JSON LLM, Vision OCR, and Audio STT) across up to 5
+zero-cost cloud providers with Multi-Key Pool Rotation, Per-Model Cooldowns, and Instant Failover:
 
-1. Google Gemini Free Tier (`GEMINI_API_KEY`, ~250-500 req/day, $0):
+1. Google Gemini Free Tier (`GEMINI_API_KEY` / `GEMINI_API_KEYS`):
    - Native Arabic/Egyptian Audio STT, Vision Handwriting OCR, Deep JSON Mind Maps & Tutor Explanations
    - Includes Open-Source `gemma-4-31b-it` hosted free on Google AI Studio as fallback.
-2. Groq Open-Source Free Tier (`GROQ_API_KEY`, ~1,000 req/day, $0, LPU 300+ tok/s):
+2. Groq Open-Source Free Tier (`GROQ_API_KEY` / `GROQ_API_KEYS`, LPU 300+ tok/s):
    - Open-Source LLM JSON: `llama-3.3-70b-versatile`, `qwen/qwen3.8-27b`, `llama-3.1-8b-instant`
    - Open-Source Vision OCR: `qwen/qwen3.8-27b`, `meta-llama/llama-4-scout-17b-16e-instruct`
    - Open-Source Whisper LPU STT: `whisper-large-v3-turbo` / `whisper-large-v3` (200x real-time!)
-3. OpenRouter Free Open-Source Gateway (`OPENROUTER_API_KEY`, 20+ `:free` models, $0):
+3. OpenRouter Free Open-Source Gateway (`OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`):
    - Official `openrouter/free` auto-router + `google/gemma-3-27b-it:free` + `meta-llama/llama-3.3-70b-instruct:free`
-   - Supports both structured JSON LLM and multimodal Vision OCR seamlessly.
+4. Cerebras High-Speed Open-Source Inference (`CEREBRAS_API_KEY` / `CEREBRAS_API_KEYS`, optional):
+   - `llama-3.3-70b`, `qwen-3-32b`, `llama3.1-8b`
+5. NVIDIA NIM Free Developer Credits (`NVIDIA_API_KEY` / `NVIDIA_API_KEYS`, optional):
+   - `meta/llama-3.3-70b-instruct`, `qwen/qwen2.5-72b-instruct`, `meta/llama-3.2-90b-vision-instruct`
 
-Uses standard `httpx` (already installed) — zero extra heavy SDK dependencies.
+Uses standard `httpx` — zero extra SDK dependencies.
 """
 
 from __future__ import annotations
@@ -37,7 +40,6 @@ from app.services.gemini_service import (
     _format_ts,
     _parse_json_lenient,
     _probe_media_duration_seconds,
-    get_gemini_client,
     guess_mime_type,
 )
 
@@ -142,7 +144,7 @@ def _extract_openai_message_text(payload: dict) -> str:
 
 
 class _OpenAICompatibleFreeClient:
-    """Shared lightweight OpenAI-compatible REST client for Groq Free Tier & OpenRouter :free."""
+    """Shared OpenAI-compatible REST client with Multi-Key Pool Rotation & Per-Model Cooldowns."""
 
     provider_name: str = "openai_compat"
     display_name: str = "OpenAI-Compatible"
@@ -150,30 +152,41 @@ class _OpenAICompatibleFreeClient:
     def __init__(
         self,
         *,
-        api_key: str,
+        api_keys: list[str],
         base_url: str,
         default_model: str,
         fallback_models: list[str],
-        vision_model: str,
-        vision_fallback_models: list[str],
+        vision_model: str = "",
+        vision_fallback_models: list[str] | None = None,
         extra_headers: dict[str, str] | None = None,
         timeout_seconds: float = 90.0,
     ) -> None:
-        self._api_key = (api_key or "").strip()
+        self._api_keys = [k.strip() for k in api_keys if k and k.strip()]
         self._base_url = base_url.rstrip("/")
         self._default_model = (default_model or "").strip()
         self._fallback_models = [m.strip() for m in fallback_models if m.strip()]
         self._vision_model = (vision_model or "").strip()
-        self._vision_fallback_models = [m.strip() for m in vision_fallback_models if m.strip()]
+        self._vision_fallback_models = [m.strip() for m in (vision_fallback_models or []) if m.strip()]
         self._extra_headers = dict(extra_headers or {})
         self._timeout = timeout_seconds
+        self._lock = threading.Lock()
+        self._rr_cursor = 0
+        self._slot_cooldown_until: dict[tuple[str, str], float] = {}
         self._last_used_model: str | None = None
         self._last_error: str | None = None
         self._discovered_text_model: str | None = None
 
     @property
+    def key_pool(self) -> list[str]:
+        return self._api_keys
+
+    @property
     def is_configured(self) -> bool:
-        return bool(self._api_key)
+        return len(self._api_keys) > 0
+
+    @property
+    def supports_vision(self) -> bool:
+        return bool(self._vision_model or self._vision_fallback_models)
 
     @property
     def last_used_model(self) -> str | None:
@@ -183,25 +196,43 @@ class _OpenAICompatibleFreeClient:
     def last_error(self) -> str | None:
         return self._last_error
 
-    def _headers(self) -> dict[str, str]:
+    def _headers_for(self, api_key: str) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self._api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         headers.update(self._extra_headers)
         return headers
 
-    def _discover_text_model(self) -> str | None:
+    def _ordered_keys(self) -> list[str]:
+        if not self._api_keys:
+            return []
+        with self._lock:
+            start = self._rr_cursor % len(self._api_keys)
+            self._rr_cursor += 1
+            return self._api_keys[start:] + self._api_keys[:start]
+
+    def _is_slot_cooling(self, api_key: str, model_name: str) -> bool:
+        with self._lock:
+            return self._slot_cooldown_until.get((api_key, model_name), 0.0) > time.time()
+
+    def _cool_slot(self, api_key: str, model_name: str, exc: Exception) -> None:
+        if not _is_rate_limit_error(exc):
+            return
+        seconds = 300.0 if _is_daily_quota_error(exc) else 60.0
+        with self._lock:
+            self._slot_cooldown_until[(api_key, model_name)] = time.time() + seconds
+
+    def _discover_text_model(self, api_key: str) -> str | None:
         if self._discovered_text_model:
             return self._discovered_text_model
         try:
             with httpx.Client(timeout=15.0) as client:
-                resp = client.get(f"{self._base_url}/models", headers=self._headers())
+                resp = client.get(f"{self._base_url}/models", headers=self._headers_for(api_key))
                 if resp.status_code != 200:
                     return None
                 items = (resp.json() or {}).get("data") or []
             ids = [str(m.get("id") or "") for m in items if isinstance(m, dict) and m.get("id")]
-            # Prefer strong open-source multilingual chat models (Qwen / Llama 70B / Gemma)
             preferred_patterns = ("qwen", "llama-3.3-70b", "gemma", "llama-4", "llama-3.1")
             for pat in preferred_patterns:
                 for mid in ids:
@@ -228,22 +259,34 @@ class _OpenAICompatibleFreeClient:
             raise RuntimeError(f"{self.display_name} API key is not configured.")
 
         candidates = list(dict.fromkeys(m for m in candidate_models if m))
-        if self._discovered_text_model and self._discovered_text_model not in candidates and not any(
-            isinstance(m.get("content"), list) for m in messages
-        ):
+        is_multimodal = any(isinstance(m.get("content"), list) for m in messages)
+        if self._discovered_text_model and self._discovered_text_model not in candidates and not is_multimodal:
             candidates.append(self._discovered_text_model)
 
+        ordered_keys = self._ordered_keys()
+        # Build (key, model) execution plan: non-cooled slots first, so rate-limited (key, model) pairs are skipped instantly!
+        slots: list[tuple[str, str]] = []
+        cooled_slots: list[tuple[str, str]] = []
+        for model_name in candidates:
+            for api_key in ordered_keys:
+                pair = (api_key, model_name)
+                if self._is_slot_cooling(api_key, model_name):
+                    cooled_slots.append(pair)
+                else:
+                    slots.append(pair)
+        plan = slots + cooled_slots
+
         last_exc: Exception | None = None
-        tried: set[str] = set()
+        tried: set[tuple[str, str]] = set()
         idx = 0
 
         with httpx.Client(timeout=self._timeout) as client:
-            while idx < len(candidates):
-                model_name = candidates[idx]
+            while idx < len(plan):
+                api_key, model_name = plan[idx]
                 idx += 1
-                if model_name in tried:
+                if (api_key, model_name) in tried:
                     continue
-                tried.add(model_name)
+                tried.add((api_key, model_name))
 
                 body: dict = {
                     "model": model_name,
@@ -257,15 +300,14 @@ class _OpenAICompatibleFreeClient:
                 try:
                     resp = client.post(
                         f"{self._base_url}/chat/completions",
-                        headers=self._headers(),
+                        headers=self._headers_for(api_key),
                         json=body,
                     )
-                    # Some free open-source models reject response_format=json_object -> retry once without it
                     if resp.status_code == 400 and json_mode and "response_format" in resp.text.lower():
                         body.pop("response_format", None)
                         resp = client.post(
                             f"{self._base_url}/chat/completions",
-                            headers=self._headers(),
+                            headers=self._headers_for(api_key),
                             json=body,
                         )
                     if resp.status_code >= 400:
@@ -285,13 +327,14 @@ class _OpenAICompatibleFreeClient:
                     self._last_error = str(exc)
                     if _is_model_unavailable_error(exc):
                         logger.warning("%s model '%s' unavailable (%s); trying next.", self.display_name, model_name, exc)
-                        disc = self._discover_text_model()
-                        if disc and disc not in tried and disc not in candidates:
-                            candidates.append(disc)
+                        if not is_multimodal:
+                            disc = self._discover_text_model(api_key)
+                            if disc and (api_key, disc) not in tried:
+                                plan.append((api_key, disc))
                         continue
                     if _is_rate_limit_error(exc):
-                        logger.warning("%s rate-limited on '%s' (%s).", self.display_name, model_name, exc)
-                        # On Groq/OpenRouter, different model families have separate free quotas -> try next model
+                        self._cool_slot(api_key, model_name, exc)
+                        logger.warning("%s rate-limited on '%s'; rotating key/model.", self.display_name, model_name)
                         continue
                     logger.warning("%s call failed on '%s': %s", self.display_name, model_name, exc)
 
@@ -318,8 +361,9 @@ class _OpenAICompatibleFreeClient:
         return _parse_json_lenient(raw_text), used_model
 
     def extract_visual_text(self, file_path: Path) -> tuple[str, str]:
-        suffix = file_path.suffix.lower()
-        if suffix == ".pdf":
+        if not self.supports_vision:
+            raise RuntimeError(f"{self.display_name} does not have a Vision model configured.")
+        if file_path.suffix.lower() == ".pdf":
             raise RuntimeError(f"{self.display_name} Vision OCR expects image files (not raw PDF).")
         data_uri = _encode_image_data_uri(file_path)
         candidates = [self._vision_model, *self._vision_fallback_models]
@@ -351,7 +395,7 @@ class GroqOpenSourceClient(_OpenAICompatibleFreeClient):
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         super().__init__(
-            api_key=self.settings.groq_api_key,
+            api_keys=self.settings.groq_key_pool,
             base_url=self.settings.groq_base_url,
             default_model=self.settings.groq_model,
             fallback_models=self.settings.groq_fallback_list,
@@ -392,7 +436,6 @@ class GroqOpenSourceClient(_OpenAICompatibleFreeClient):
             dict.fromkeys([self.settings.groq_stt_model.strip(), "whisper-large-v3-turbo", "whisper-large-v3"])
         )
         mime = guess_mime_type(file_path)
-        headers = {"Authorization": f"Bearer {self._api_key}"}
 
         last_exc: Exception | None = None
         payload: dict | None = None
@@ -402,36 +445,40 @@ class GroqOpenSourceClient(_OpenAICompatibleFreeClient):
             for model_name in stt_models:
                 if not model_name:
                     continue
-                data_fields: list[tuple[str, str]] = [
-                    ("model", model_name),
-                    ("response_format", "verbose_json"),
-                    ("timestamp_granularities[]", "segment"),
-                    ("temperature", "0"),
-                ]
-                if norm_lang:
-                    data_fields.append(("language", norm_lang[:5]))
-                if context and context.strip():
-                    data_fields.append(("prompt", context.strip()[:220]))
+                for api_key in self._ordered_keys():
+                    headers = {"Authorization": f"Bearer {api_key}"}
+                    data_fields: list[tuple[str, str]] = [
+                        ("model", model_name),
+                        ("response_format", "verbose_json"),
+                        ("timestamp_granularities[]", "segment"),
+                        ("temperature", "0"),
+                    ]
+                    if norm_lang:
+                        data_fields.append(("language", norm_lang[:5]))
+                    if context and context.strip():
+                        data_fields.append(("prompt", context.strip()[:220]))
 
-                try:
-                    with file_path.open("rb") as fh:
-                        resp = client.post(
-                            f"{self._base_url}/audio/transcriptions",
-                            headers=headers,
-                            data=data_fields,
-                            files={"file": (file_path.name, fh, mime)},
-                        )
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"{resp.status_code} {resp.text[:350]}")
-                    payload = resp.json()
-                    used_model = model_name
-                    self._last_used_model = used_model
-                    self._last_error = None
+                    try:
+                        with file_path.open("rb") as fh:
+                            resp = client.post(
+                                f"{self._base_url}/audio/transcriptions",
+                                headers=headers,
+                                data=data_fields,
+                                files={"file": (file_path.name, fh, mime)},
+                            )
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"{resp.status_code} {resp.text[:350]}")
+                        payload = resp.json()
+                        used_model = model_name
+                        self._last_used_model = used_model
+                        self._last_error = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        self._last_error = str(exc)
+                        logger.warning("Groq Whisper STT failed on '%s': %s", model_name, exc)
+                if payload is not None:
                     break
-                except Exception as exc:
-                    last_exc = exc
-                    self._last_error = str(exc)
-                    logger.warning("Groq Whisper STT failed on '%s': %s", model_name, exc)
 
         if not isinstance(payload, dict):
             raise RuntimeError(f"Groq Whisper STT failed: {last_exc}") from last_exc
@@ -443,7 +490,6 @@ class GroqOpenSourceClient(_OpenAICompatibleFreeClient):
         det_lang = "ar" if raw_lang.startswith("arab") or raw_lang == "ar" else raw_lang[:10]
         raw_segments = payload.get("segments") if isinstance(payload.get("segments"), list) else []
 
-        # Merge short Whisper segments into readable 18-30s study paragraphs
         segments: list[TranscriptSegment] = []
         buf_texts: list[str] = []
         buf_start = 0.0
@@ -544,7 +590,7 @@ class OpenRouterFreeClient(_OpenAICompatibleFreeClient):
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         super().__init__(
-            api_key=self.settings.openrouter_api_key,
+            api_keys=self.settings.openrouter_key_pool,
             base_url=self.settings.openrouter_base_url,
             default_model=self.settings.openrouter_model,
             fallback_models=self.settings.openrouter_fallback_list,
@@ -557,8 +603,44 @@ class OpenRouterFreeClient(_OpenAICompatibleFreeClient):
         )
 
 
+class CerebrasOpenSourceClient(_OpenAICompatibleFreeClient):
+    """Cerebras ultra-fast Open-Source Inference client (`llama-3.3-70b`, `qwen-3-32b`)."""
+
+    provider_name = "cerebras"
+    display_name = "Cerebras"
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        super().__init__(
+            api_keys=self.settings.cerebras_key_pool,
+            base_url=self.settings.cerebras_base_url,
+            default_model=self.settings.cerebras_model,
+            fallback_models=self.settings.cerebras_fallback_list,
+            vision_model="",
+            vision_fallback_models=[],
+        )
+
+
+class NvidiaNimClient(_OpenAICompatibleFreeClient):
+    """NVIDIA NIM developer free credits Open-Source client (Llama 3.3 70B / Qwen2.5 72B / Llama Vision 90B)."""
+
+    provider_name = "nvidia"
+    display_name = "NVIDIA NIM"
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        super().__init__(
+            api_keys=self.settings.nvidia_key_pool,
+            base_url=self.settings.nvidia_base_url,
+            default_model=self.settings.nvidia_model,
+            fallback_models=self.settings.nvidia_fallback_list,
+            vision_model=self.settings.nvidia_vision_model,
+            vision_fallback_models=self.settings.nvidia_vision_fallback_list,
+        )
+
+
 class CloudAiRouter:
-    """Automatic zero-cost multi-provider cloud router with rate-limit cooldowns & instant failover."""
+    """High-scale multi-provider free cloud router with multi-key rotation, cooldowns & instant failover."""
 
     def __init__(
         self,
@@ -567,13 +649,18 @@ class CloudAiRouter:
         gemini: GeminiMultimodalClient | None = None,
         groq: GroqOpenSourceClient | None = None,
         openrouter: OpenRouterFreeClient | None = None,
+        cerebras: CerebrasOpenSourceClient | None = None,
+        nvidia: NvidiaNimClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._gemini_override = gemini
         self.groq = groq or GroqOpenSourceClient(self.settings)
         self.openrouter = openrouter or OpenRouterFreeClient(self.settings)
+        self.cerebras = cerebras or CerebrasOpenSourceClient(self.settings)
+        self.nvidia = nvidia or NvidiaNimClient(self.settings)
         self._lock = threading.Lock()
         self._cooldown_until: dict[str, float] = {}
+        self._total_requests = 0
         self._last_used_provider: str | None = None
         self._last_used_model: str | None = None
         self._last_error: str | None = None
@@ -591,6 +678,8 @@ class CloudAiRouter:
             "gemini": self.gemini,
             "groq": self.groq,
             "openrouter": self.openrouter,
+            "cerebras": self.cerebras,
+            "nvidia": self.nvidia,
         }
 
     def configured_providers(self) -> list[str]:
@@ -629,6 +718,8 @@ class CloudAiRouter:
         configured = self.configured_providers()
         if capability == "stt":
             configured = [p for p in configured if p in ("gemini", "groq")]
+        elif capability == "vision":
+            configured = [p for p in configured if p in ("gemini", "groq", "openrouter", "nvidia")]
         ready = [p for p in configured if self._cooldown_remaining(p) == 0]
         cooling = [p for p in configured if self._cooldown_remaining(p) > 0]
         return ready + cooling
@@ -641,7 +732,7 @@ class CloudAiRouter:
         prefer_pro: bool = False,
         max_output_tokens: int = 8192,
     ) -> tuple[dict | list | None, str, str]:
-        """Run structured JSON generation across Gemini Free -> Groq Open-Source -> OpenRouter Free."""
+        """Run structured JSON generation across Gemini -> Groq -> OpenRouter -> Cerebras -> NVIDIA NIM."""
         candidates = self._ordered_candidates("llm")
         if not candidates:
             raise RuntimeError("No cloud AI provider keys are configured in Motafawweq-ai/.env.")
@@ -657,24 +748,21 @@ class CloudAiRouter:
                         max_output_tokens=max_output_tokens,
                     )
                     label = f"Gemini ({model_name})"
-                elif provider == "groq":
-                    parsed, model_name = self.groq.generate_json(
-                        system_prompt,
-                        user_prompt,
-                        max_output_tokens=max_output_tokens,
-                    )
-                    label = f"Groq ({model_name})"
                 else:
-                    parsed, model_name = self.openrouter.generate_json(
+                    client = self._client_map()[provider]
+                    parsed, model_name = client.generate_json(  # type: ignore[union-attr]
                         system_prompt,
                         user_prompt,
                         max_output_tokens=max_output_tokens,
                     )
-                    label = f"OpenRouter ({model_name})"
+                    disp = getattr(client, "display_name", provider.title())
+                    label = f"{disp} ({model_name})"
 
                 if parsed is None:
                     raise RuntimeError(f"{label} returned unparseable JSON.")
 
+                with self._lock:
+                    self._total_requests += 1
                 self._last_used_provider = provider
                 self._last_used_model = label
                 self._last_error = None
@@ -688,7 +776,7 @@ class CloudAiRouter:
         raise RuntimeError(f"All free cloud LLM providers failed: {last_exc}") from last_exc
 
     def extract_visual_text(self, file_path: Path) -> tuple[str, str, str]:
-        """Run Vision OCR across Gemini Vision -> Groq Multimodal -> OpenRouter Free Vision."""
+        """Run Vision OCR across Gemini Vision -> Groq Multimodal -> OpenRouter Free -> NVIDIA Vision."""
         candidates = self._ordered_candidates("vision")
         if not candidates:
             raise RuntimeError("No cloud Vision AI provider keys are configured.")
@@ -700,16 +788,17 @@ class CloudAiRouter:
                     text = self.gemini.extract_visual_text(file_path)
                     model_name = self.gemini.last_used_model or self.settings.gemini_stt_model
                     label = f"Gemini ({model_name})"
-                elif provider == "groq":
-                    text, model_name = self.groq.extract_visual_text(file_path)
-                    label = f"Groq ({model_name})"
                 else:
-                    text, model_name = self.openrouter.extract_visual_text(file_path)
-                    label = f"OpenRouter ({model_name})"
+                    client = self._client_map()[provider]
+                    text, model_name = client.extract_visual_text(file_path)  # type: ignore[union-attr]
+                    disp = getattr(client, "display_name", provider.title())
+                    label = f"{disp} ({model_name})"
 
                 if not text or not text.strip():
                     raise RuntimeError(f"{label} returned empty Vision OCR output.")
 
+                with self._lock:
+                    self._total_requests += 1
                 self._last_used_provider = provider
                 self._last_used_model = label
                 self._last_error = None
@@ -755,6 +844,8 @@ class CloudAiRouter:
                         context=context,
                         progress_cb=progress_cb,
                     )
+                with self._lock:
+                    self._total_requests += 1
                 self._last_used_provider = provider
                 self._last_used_model = res.model
                 self._last_error = None
@@ -769,10 +860,20 @@ class CloudAiRouter:
 
     def health_snapshot(self) -> dict:
         configured = self.configured_providers()
+        total_keys = (
+            len(self.gemini.key_pool)
+            + len(self.groq.key_pool)
+            + len(self.openrouter.key_pool)
+            + len(self.cerebras.key_pool)
+            + len(self.nvidia.key_pool)
+        )
         return {
             "active": self.is_active,
             "provider_order": self.settings.cloud_provider_list,
             "configured_providers": configured,
+            "total_configured_keys": total_keys,
+            "total_cloud_requests": self._total_requests,
+            "concurrency": max(1, int(self.settings.ai_cloud_concurrency)),
             "allow_local_fallback": self.settings.gemini_allow_local_fallback,
             "last_used_provider": self._last_used_provider,
             "last_used_model": self._last_used_model,
@@ -780,6 +881,7 @@ class CloudAiRouter:
             "providers": {
                 "gemini": {
                     "configured": self.gemini.is_configured,
+                    "keys_count": len(self.gemini.key_pool),
                     "model": self.settings.gemini_model,
                     "fallback_models": self.settings.gemini_fallback_list,
                     "cooldown_remaining_sec": self._cooldown_remaining("gemini"),
@@ -788,6 +890,7 @@ class CloudAiRouter:
                 },
                 "groq": {
                     "configured": self.groq.is_configured,
+                    "keys_count": len(self.groq.key_pool),
                     "model": self.settings.groq_model,
                     "vision_model": self.settings.groq_vision_model,
                     "stt_model": self.settings.groq_stt_model,
@@ -797,11 +900,29 @@ class CloudAiRouter:
                 },
                 "openrouter": {
                     "configured": self.openrouter.is_configured,
+                    "keys_count": len(self.openrouter.key_pool),
                     "model": self.settings.openrouter_model,
                     "vision_model": self.settings.openrouter_vision_model,
                     "cooldown_remaining_sec": self._cooldown_remaining("openrouter"),
                     "last_used_model": self.openrouter.last_used_model,
                     "last_error": self.openrouter.last_error,
+                },
+                "cerebras": {
+                    "configured": self.cerebras.is_configured,
+                    "keys_count": len(self.cerebras.key_pool),
+                    "model": self.settings.cerebras_model,
+                    "cooldown_remaining_sec": self._cooldown_remaining("cerebras"),
+                    "last_used_model": self.cerebras.last_used_model,
+                    "last_error": self.cerebras.last_error,
+                },
+                "nvidia": {
+                    "configured": self.nvidia.is_configured,
+                    "keys_count": len(self.nvidia.key_pool),
+                    "model": self.settings.nvidia_model,
+                    "vision_model": self.settings.nvidia_vision_model,
+                    "cooldown_remaining_sec": self._cooldown_remaining("nvidia"),
+                    "last_used_model": self.nvidia.last_used_model,
+                    "last_error": self.nvidia.last_error,
                 },
             },
         }

@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.core.config import get_settings
 from app.core.gpu_manager import get_gpu_coordinator
+from app.services.ai_cache import get_ai_cache
 from app.services.cloud_router import get_cloud_router
 from app.services.gemini_service import get_gemini_client
 from app.services.llm_service import get_llm_engine
@@ -21,6 +22,7 @@ def health_check() -> dict:
     llm_engine = get_llm_engine()
     gemini = get_gemini_client()
     cloud_router = get_cloud_router()
+    ai_cache = get_ai_cache()
     coordinator = get_gpu_coordinator()
 
     router_snap = cloud_router.health_snapshot()
@@ -29,23 +31,22 @@ def health_check() -> dict:
     stt_cloud_active = cloud_active and any(p in ("gemini", "groq") for p in configured_cloud)
     primary_cloud = configured_cloud[0] if configured_cloud else None
 
-    if primary_cloud == "groq":
-        primary_llm_label = f"Groq ({settings.groq_model})"
-        primary_stt_engine = "groq_whisper"
-    elif primary_cloud == "openrouter":
-        primary_llm_label = f"OpenRouter ({settings.openrouter_model})"
-        primary_stt_engine = stt_engine.active_engine
-    elif primary_cloud == "gemini":
-        primary_llm_label = f"Gemini ({settings.gemini_model})"
-        primary_stt_engine = "gemini"
-    else:
-        primary_llm_label = settings.llm_model
-        primary_stt_engine = stt_engine.active_engine
+    primary_model_map = {
+        "gemini": (f"Gemini ({settings.gemini_model})", "gemini"),
+        "groq": (f"Groq ({settings.groq_model})", "groq_whisper"),
+        "openrouter": (f"OpenRouter ({settings.openrouter_model})", stt_engine.active_engine),
+        "cerebras": (f"Cerebras ({settings.cerebras_model})", stt_engine.active_engine),
+        "nvidia": (f"NVIDIA NIM ({settings.nvidia_model})", stt_engine.active_engine),
+    }
+    primary_llm_label, primary_stt_engine = primary_model_map.get(
+        primary_cloud or "",
+        (settings.llm_model, stt_engine.active_engine),
+    )
 
     return {
         "status": "ok",
         "service": "motafawweq-ai",
-        "version": "3.1.0",
+        "version": "3.2.0",
         "provider": settings.active_provider_name,
         "capabilities": [
             "speech_to_text",
@@ -61,11 +62,18 @@ def health_check() -> dict:
             "free_cloud_router",
             "groq_open_source",
             "openrouter_free",
+            "cerebras_open_source",
+            "nvidia_nim",
+            "multi_key_pool",
+            "content_hash_cache",
+            "multi_task_prompt_fusion",
         ],
+        "cache": ai_cache.stats(),
         "cloud_router": router_snap,
         "gemini": {
             "active": gemini.is_active,
             "configured": gemini.is_configured,
+            "keys_count": len(gemini.key_pool),
             "model": settings.gemini_model,
             "pro_model": settings.gemini_pro_model,
             "stt_model": settings.gemini_stt_model,
