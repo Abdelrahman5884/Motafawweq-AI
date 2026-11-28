@@ -199,27 +199,39 @@ class GeminiMultimodalClient:
             if self._client is not None:
                 return self._client
             from google import genai
+            from google.genai import types
 
-            self._client = genai.Client(api_key=self.settings.gemini_api_key.strip())
+            # google-genai>=3.x defaults to v1 where system_instruction & structured outputs are rejected;
+            # pin v1beta explicitly so system_instruction, response_mime_type & multimodal Parts work reliably.
+            self._client = genai.Client(
+                api_key=self.settings.gemini_api_key.strip(),
+                http_options=types.HttpOptions(api_version="v1beta"),
+            )
             return self._client
 
     def _discover_available_flash_model(self, client) -> str | None:
-        """Dynamically query Gemini API for the newest available Flash model if static aliases rotate."""
+        """Dynamically query Gemini API for the newest stable available Flash model if static aliases rotate."""
         if self._discovered_flash_model:
             return self._discovered_flash_model
         try:
             candidates: list[str] = []
             for m in client.models.list():
                 name = str(getattr(m, "name", "") or "").replace("models/", "")
+                low = name.lower()
                 methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-                if "gemini" in name.lower() and "flash" in name.lower() and "embedding" not in name.lower():
+                if "gemini" in low and "flash" in low and "embedding" not in low:
                     if not methods or any("generatecontent" in str(a).lower() for a in methods):
                         candidates.append(name)
             if candidates:
-                # Prefer non-lite, highest version sort
-                non_lite = [c for c in candidates if "lite" not in c.lower() and "image" not in c.lower() and "tts" not in c.lower()]
-                pool = non_lite or candidates
-                pool.sort(reverse=True)
+                excluded = ("lite", "image", "tts", "preview", "omni", "exp", "audio", "live")
+                stable = [c for c in candidates if not any(bad in c.lower() for bad in excluded)]
+                pool = stable or [c for c in candidates if "image" not in c.lower() and "tts" not in c.lower()] or candidates
+
+                def _version_key(model_id: str) -> tuple[int, ...]:
+                    nums = [int(x) for x in re.findall(r"\d+", model_id)]
+                    return tuple(nums) if nums else (0,)
+
+                pool.sort(key=_version_key, reverse=True)
                 self._discovered_flash_model = pool[0]
                 logger.info("Dynamically discovered active Gemini model: %s", self._discovered_flash_model)
                 return self._discovered_flash_model
@@ -236,6 +248,8 @@ class GeminiMultimodalClient:
         if self.settings.gemini_model:
             ordered.append(self.settings.gemini_model.strip())
         ordered.extend(self.settings.gemini_fallback_list)
+        # Built-in safety net of current stable Flash + Google-hosted Open-Source Gemma 4 31B
+        ordered.extend(["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemma-4-31b-it"])
         if self._discovered_flash_model:
             ordered.append(self._discovered_flash_model)
         # Preserve order, remove duplicates & empties
@@ -257,7 +271,7 @@ class GeminiMultimodalClient:
 
         client = self._get_client()
         candidates = self._candidate_models(preferred_model, prefer_pro=prefer_pro)
-        config_kwargs: dict = {
+        base_config_kwargs: dict = {
             "system_instruction": system_instruction,
             "temperature": temperature,
             "max_output_tokens": min(
@@ -266,8 +280,7 @@ class GeminiMultimodalClient:
             ),
         }
         if response_mime_type:
-            config_kwargs["response_mime_type"] = response_mime_type
-        gen_config = types.GenerateContentConfig(**config_kwargs)
+            base_config_kwargs["response_mime_type"] = response_mime_type
 
         last_exc: Exception | None = None
         tried: set[str] = set()
@@ -279,6 +292,13 @@ class GeminiMultimodalClient:
             if model_name in tried:
                 continue
             tried.add(model_name)
+
+            # Disable hidden thinking scratchpad on Flash models so they respond 5x faster
+            # and never waste output token budget before closing structured JSON objects.
+            per_model_kwargs = dict(base_config_kwargs)
+            if "flash" in model_name.lower() and hasattr(types, "ThinkingConfig"):
+                per_model_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            gen_config = types.GenerateContentConfig(**per_model_kwargs)
 
             for attempt in range(2):
                 try:
@@ -302,7 +322,7 @@ class GeminiMultimodalClient:
                         if discovered and discovered not in tried and discovered not in candidates:
                             candidates.append(discovered)
                         break
-                    if _is_transient_error(exc) and attempt == 0:
+                    if _is_transient_error(exc) and attempt == 0 and "limit: 0" not in str(exc).lower():
                         logger.warning("Gemini transient error on '%s' (%s); retrying in 2.5s...", model_name, exc)
                         time.sleep(2.5)
                         continue
@@ -530,17 +550,26 @@ class GeminiMultimodalClient:
         media_part, remote_file = self._upload_or_inline_part(file_path)
         try:
             system_instruction = (
-                "You are an expert educational Vision OCR engine (NotebookLM quality). "
-                "Accurately read ALL Arabic and English text, handwritten classroom whiteboard notes, "
-                "mathematical formulas, chemical equations, tables, and diagram labels from the image or document."
+                "You are an expert educational Vision OCR engine (Google NotebookLM quality). "
+                "Your specialty is reading Arabic and English handwritten student notebooks, classroom whiteboards, "
+                "printed slides, chemical/math equations, and branched diagrams with near-100% accuracy.\n"
+                "CRITICAL FILTERING RULES:\n"
+                "1. COMPLETELY IGNORE non-educational UI chrome: phone status bars (clocks like 1:52, battery percentages like 70%, "
+                "signal/Wi-Fi icons), gallery/carousel counters (like 17/2 or page dots), Android/iOS navigation buttons, "
+                "volume/close icons, decorative stickers (butterflies/emojis), and empty printed notebook labels ('Subject:', 'Date:').\n"
+                "2. Read cursive Arabic handwriting carefully using subject-matter context (Chemistry, Biology, Physics, Math, etc.) "
+                "so every word is grammatically and scientifically accurate.\n"
+                "3. Preserve exact chemical formulas, ions, charges, and symbols verbatim (e.g., C, H, COOH, NH2, OH, M+, X-, ATP, C6H12O6) "
+                "and preserve arrow relationships (e.g., COOH → حمض، M+ → موجب / قاعدي / كاتيون)."
             )
             prompt = (
-                "Extract ALL readable text, bullet points, equations, and diagram labels from this educational image/document "
-                "in natural top-to-bottom reading order.\n"
-                "Rules:\n"
-                "- Preserve Arabic text with accurate spelling and keep English terms/symbols/formulas verbatim (e.g. ATP, F = m * a, C6H12O6).\n"
-                "- If there is a diagram or chart, briefly state its labeled branches/relationships.\n"
-                "- Return ONLY the extracted study text (no meta-commentary)."
+                "Extract ALL educational study content from this image or document in clean, structured top-to-bottom reading order.\n"
+                "Formatting rules:\n"
+                "- Put the main highlighted/top educational heading first on line 1.\n"
+                "- Preserve every sub-heading, comparison column, question ('علل: ...') + answer, bullet point, formula, and branched diagram.\n"
+                "- For branched diagrams or arrows (e.g., X → A, B, C), list the parent label followed by each branch clearly.\n"
+                "- NEVER include phone status bars (time, battery, 17/2), navigation icons, stickers, or meta-commentary.\n"
+                "- Return ONLY the clean extracted study text."
             )
             text, _ = self._call_with_fallback(
                 contents=[media_part, prompt],

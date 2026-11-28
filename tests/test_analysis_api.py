@@ -479,6 +479,10 @@ def test_extract_text_endpoint_handles_documents_and_mocked_image_ocr(monkeypatc
             ]
 
     monkeypatch.setattr("app.services.document_loader._get_ocr_reader", lambda: _FakeOcrReader())
+    monkeypatch.setattr(
+        "app.services.document_loader.get_settings",
+        lambda: get_settings().model_copy(update={"ai_provider": "local"}),
+    )
 
     img_path = tmp_path / "board.png"
     Image.new("RGB", (200, 100), color=(255, 255, 255)).save(img_path)
@@ -666,3 +670,44 @@ def test_normalize_lecture_explanation_rich_and_fallback() -> None:
     fb = normalize_lecture_explanation(None, segs, "البناء الضوئي", 80, "ar")
     assert len(fb.sections) >= 1
     assert "البناء الضوئي" in fb.overviewAr
+
+
+def test_normalize_concept_graph_never_uses_camera_filename_as_root_title() -> None:
+    from app.services.llm_service import is_generic_filename_title
+
+    assert is_generic_filename_title("photo_2026-11-28_13-53-25")
+    assert is_generic_filename_title("IMG_20261128_120000.jpg")
+    assert is_generic_filename_title("Screenshot_2026-11-28")
+    assert not is_generic_filename_title("التحليل الكيميائي")
+
+    segs = [
+        AnalysisSegmentInput(
+            start_seconds=0,
+            end_seconds=55,
+            timestamp="00:00",
+            text="1:52 70% 17/2\nالتحليل الكيميائي\nينقسم إلى تحليل وصفي وتحليل كمي",
+        ),
+    ]
+    # 1. Fallback tree must NOT use camera filename as root node label
+    fallback_tree = normalize_concept_graph(None, segs, 60, "photo_2026-11-28_13-53-25", "ar")
+    assert "photo_" not in fallback_tree.labelAr
+    assert "التحليل الكيميائي" in fallback_tree.labelAr
+
+    # 2. Even if an LLM echoes the camera filename as root label, sanitizer replaces it with content topic
+    llm_echoed = normalize_concept_graph(
+        {
+            "labelAr": "photo_2026-11-28_13-53-25",
+            "summaryAr": "مراجعة التحليل الكيميائي",
+            "children": [
+                {"labelAr": "التحليل الوصفي", "summaryAr": "التعرف على مكونات المادة الأساسية", "children": []},
+                {"labelAr": "التحليل الكمي", "summaryAr": "التعرف على نسبة كل مكون", "children": []},
+            ],
+        },
+        segs,
+        60,
+        "photo_2026-11-28_13-53-25",
+        "ar",
+    )
+    assert "photo_" not in llm_echoed.labelAr
+    assert "التحليل الكيميائي" in llm_echoed.labelAr
+    assert len(llm_echoed.children) == 2

@@ -183,22 +183,23 @@ def _get_ocr_reader():
 def _extract_image_chunks(file_path: Path, max_chars: int) -> list[str]:
     """Extract Arabic + English text from whiteboard/notebook/slide images.
 
-    Uses Google Gemini Native Vision first when configured (reads handwritten Arabic,
-    math/chemistry equations, and diagrams at NotebookLM quality), with seamless CPU EasyOCR fallback.
+    Uses the Free Multi-Provider Cloud Vision Router first (Gemini Vision -> Groq Multimodal -> OpenRouter Free)
+    to read cursive Arabic handwriting, formulas & diagrams at NotebookLM quality, with CPU EasyOCR fallback.
     """
     settings = get_settings()
-    if settings.use_gemini:
+    if settings.use_cloud:
         try:
-            from app.services.gemini_service import get_gemini_client
+            from app.services.cloud_router import CloudAiRouter, get_cloud_router
 
-            gemini = get_gemini_client()
-            if gemini.is_configured:
-                vision_text = _clean_doc_text(gemini.extract_visual_text(file_path))
+            router = get_cloud_router() if settings is get_settings() else CloudAiRouter(settings)
+            if router.configured_providers():
+                raw_vision, _model_lbl, _provider = router.extract_visual_text(file_path)
+                vision_text = _clean_doc_text(raw_vision)
                 if vision_text:
                     paragraphs = [p.strip() for p in vision_text.split("\n") if p.strip()]
                     return _chunk_paragraphs(paragraphs, max_chars=max_chars, target_chunk_size=750)
         except Exception as exc:
-            logger.warning("Gemini Vision OCR failed (%s); falling back to local CPU EasyOCR.", exc)
+            logger.warning("Free cloud Vision OCR failed (%s); falling back to local CPU EasyOCR.", exc)
 
     import numpy as np
     from PIL import Image, ImageOps

@@ -818,16 +818,22 @@ class HybridSttEngine:
         context: str | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscribeResult:
-        # Cloud-First: Google Gemini Native Multimodal Audio (NotebookLM-grade Arabic/Egyptian + English accuracy)
-        if self.settings.use_gemini:
-            from app.services.gemini_service import get_gemini_client
+        # Cloud-First Free Router: Gemini Native Audio -> Groq Whisper-Large-v3-Turbo LPU -> Local QwenCleo/Whisper
+        if self.settings.use_cloud:
+            from app.services.cloud_router import CloudAiRouter, get_cloud_router
 
-            gemini = get_gemini_client()
-            if gemini.is_configured:
+            router = (
+                get_cloud_router()
+                if self.settings is get_settings()
+                else CloudAiRouter(self.settings)
+            )
+            stt_cloud_providers = [p for p in router.configured_providers() if p in ("gemini", "groq")]
+            strict_cloud = self.settings.ai_provider in ("cloud", "gemini", "groq")
+            if stt_cloud_providers:
                 try:
                     if progress_cb:
                         progress_cb(10, "loading_model", language, None, 0, None)
-                    return gemini.transcribe_audio_file(
+                    return router.transcribe_audio_file(
                         file_path,
                         language=language,
                         speaker=speaker,
@@ -835,16 +841,16 @@ class HybridSttEngine:
                         progress_cb=progress_cb,
                     )
                 except Exception as exc:
-                    if self.settings.ai_provider == "gemini" and not self.settings.gemini_allow_local_fallback:
+                    if strict_cloud and not self.settings.gemini_allow_local_fallback:
                         raise
                     logger.warning(
-                        "Gemini native audio STT failed (%s); falling back to local QwenCleo/Whisper engine.",
+                        "Free cloud STT router failed (%s); falling back to local QwenCleo/Whisper engine.",
                         exc,
                     )
-            elif self.settings.ai_provider == "gemini":
+            elif strict_cloud:
                 raise RuntimeError(
-                    "AI_PROVIDER=gemini requires GEMINI_API_KEY in Motafawweq-ai/.env "
-                    "(get a free key at https://aistudio.google.com/apikey)."
+                    f"AI_PROVIDER={self.settings.ai_provider} requires GEMINI_API_KEY or GROQ_API_KEY "
+                    "in Motafawweq-ai/.env."
                 )
 
         if progress_cb:

@@ -103,6 +103,40 @@ LEADING_ORDINAL_RE = re.compile(
 )
 ITEM_COLON_DEF_RE = re.compile(r"^([^:：\-—]{2,70}?)\s*(?:[:：]|—|\s-\s)\s*(.{6,})$")
 ITEM_PAREN_DEF_RE = re.compile(r"^([^()]{2,65}?)\s*\(([^()]{6,180})\)\s*$")
+GENERIC_FILENAME_TITLE_RE = re.compile(
+    r"^(?:(?:photo|img|image|screenshot|whatsapp[\s_-]*image|pxl|dsc|dcim|scan|cam|vid|video|"
+    r"audio|voice|recording|media|file|doc|page|slide|attachment|upload)[\s_-]*[\d_\-\s.]*|"
+    r"[\d_\-\s.]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.IGNORECASE,
+)
+STATUS_BAR_NOISE_RE = re.compile(
+    r"(?:\b\d{1,2}\s*:\s*\d{2}\b|\b\d{1,3}\s*%|\b\d{1,2}\s*/\s*\d{1,2}\b)",
+)
+
+
+def is_generic_filename_title(title: str | None) -> bool:
+    """Detect raw camera/screenshot/upload filenames (e.g. photo_2026-11-28_13-53-25) that must never be a root topic."""
+    raw = (title or "").strip()
+    if not raw or len(raw) < 2:
+        return True
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", raw).strip()
+    if not stem or len(stem) < 2:
+        return True
+    return bool(GENERIC_FILENAME_TITLE_RE.match(stem))
+
+
+def derive_topic_title_from_segments(segments: list[AnalysisSegmentInput], lang: str) -> str:
+    """Derive a clean academic root heading from actual content lines, stripping phone status-bar artifacts."""
+    for seg in segments:
+        for line in re.split(r"[\n،,.!?؟]+", seg.text or ""):
+            cleaned = STATUS_BAR_NOISE_RE.sub(" ", line)
+            cleaned = MULTISPACE_RE.sub(" ", cleaned).strip(" -–—:：•*#")
+            if len(cleaned) >= 4 and (ARABIC_CHAR_RE.search(cleaned) or LATIN_CHAR_RE.search(cleaned)):
+                words = cleaned.split()
+                candidate = " ".join(words[:7])
+                if len(candidate) >= 4 and not is_generic_filename_title(candidate):
+                    return clean_str(candidate, max_len=72)
+    return "ملخص محتوى المحاضرة" if lang == "ar" else "Lecture Overview"
 
 
 def _normalize_token(tok: str) -> str:
@@ -164,8 +198,8 @@ def build_grounded_fallback_tree(
 
     root_label = (
         clean_str(lesson_title, max_len=80)
-        if lesson_title and len(lesson_title.strip()) >= 2
-        else ("ملخص محتوى التسجيل" if lang == "ar" else "Recording Overview")
+        if lesson_title and not is_generic_filename_title(lesson_title)
+        else derive_topic_title_from_segments(segments, lang)
     )
     children: list[ConceptGraphNode] = []
     for idx, (secs, text) in enumerate(clauses[:18], start=1):
@@ -782,6 +816,17 @@ def normalize_concept_graph(
     if isinstance(raw_tree, dict):
         built_root = _walk(raw_tree, 1)
         if built_root is not None:
+            # Never allow raw camera/screenshot filenames (e.g. photo_2026-11-28_13-53-25) as root node label
+            if is_generic_filename_title(built_root.labelAr) and is_generic_filename_title(built_root.labelEn):
+                derived = (
+                    clean_str(lesson_title, max_len=80)
+                    if lesson_title and not is_generic_filename_title(lesson_title)
+                    else derive_topic_title_from_segments(segments, lang)
+                )
+                built_root.label = derived
+                built_root.labelAr = derived
+                built_root.labelEn = derived
+
             # Anti-hallucination guard: verify generated concepts actually match the transcript
             transcript_tokens = extract_content_tokens(" ".join(s.text for s in segments))
             tree_text = collect_tree_text(built_root)
@@ -1276,7 +1321,11 @@ def normalize_lecture_explanation(
     )
 
     if not overview_ar:
-        fallback_topic = clean_str(lesson_title, max_len=100) or "هذه الحصة"
+        fallback_topic = (
+            clean_str(lesson_title, max_len=100)
+            if lesson_title and not is_generic_filename_title(lesson_title)
+            else derive_topic_title_from_segments(segments, lang)
+        ) or "هذه الحصة"
         overview_ar = (
             f"شرح مبسّط ومنظّم لمحتوى «{fallback_topic}» يوضح الأفكار الأساسية والتفاصيل العملية خطوة بخطوة."
             if lang == "ar"
@@ -1572,22 +1621,37 @@ class LlmAnalysisEngine:
                 "4. Output STRICTLY VALID JSON only, with no prose or markdown outside JSON."
             )
 
-        # Acquire GPU slot ONLY when running locally; Cloud Gemini uses 0 MB GPU VRAM & 180K-char context!
-        from app.services.gemini_service import get_gemini_client
+        # Acquire GPU slot ONLY when running locally; Cloud Free Router (Gemini/Groq/OpenRouter) uses 0 MB GPU VRAM!
+        from app.services.cloud_router import CloudAiRouter, get_cloud_router
 
-        gemini_client = get_gemini_client()
-        if self.settings.ai_provider == "gemini" and not gemini_client.is_configured:
+        cloud_router = (
+            get_cloud_router()
+            if self.settings is get_settings()
+            else CloudAiRouter(self.settings)
+        )
+        strict_cloud = self.settings.ai_provider in ("cloud", "gemini", "groq", "openrouter")
+        if strict_cloud and not cloud_router.configured_providers():
             raise RuntimeError(
-                "AI_PROVIDER=gemini requires GEMINI_API_KEY in Motafawweq-ai/.env "
-                "(get a free key at https://aistudio.google.com/apikey)."
+                f"AI_PROVIDER={self.settings.ai_provider} requires at least one cloud API key "
+                "(GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY) in Motafawweq-ai/.env."
             )
 
-        use_cloud_gemini = self.settings.use_gemini and gemini_client.is_configured
-        active_model_label = f"Gemini ({self.settings.gemini_model})" if use_cloud_gemini else self.settings.llm_model
-        active_device_label = "cloud" if use_cloud_gemini else self._device
-        active_quant_label = "multimodal-api" if use_cloud_gemini else self._quantization
+        use_cloud_router = cloud_router.is_active
+        configured_cloud = cloud_router.configured_providers()
+        primary_cloud_name = configured_cloud[0] if configured_cloud else "gemini"
+        if use_cloud_router:
+            if primary_cloud_name == "groq":
+                active_model_label = f"Groq ({self.settings.groq_model})"
+            elif primary_cloud_name == "openrouter":
+                active_model_label = f"OpenRouter ({self.settings.openrouter_model})"
+            else:
+                active_model_label = f"Gemini ({self.settings.gemini_model})"
+        else:
+            active_model_label = self.settings.llm_model
+        active_device_label = "cloud" if use_cloud_router else self._device
+        active_quant_label = "free-cloud-router" if use_cloud_router else self._quantization
 
-        if use_cloud_gemini and segments:
+        if use_cloud_router and segments:
             transcript_text = build_condensed_transcript(segments, max_chars=self.settings.gemini_max_input_chars)
 
         def _invoke_json(
@@ -1597,28 +1661,28 @@ class LlmAnalysisEngine:
             max_new_tokens: int = 1200,
             prefer_pro: bool = False,
         ) -> dict | list | None:
-            nonlocal use_cloud_gemini, active_model_label, active_device_label, active_quant_label
-            if use_cloud_gemini:
+            nonlocal use_cloud_router, active_model_label, active_device_label, active_quant_label
+            if use_cloud_router:
                 try:
                     cloud_tokens = min(
                         max(max_new_tokens * 2, 2048),
                         self.settings.gemini_max_output_tokens,
                     )
-                    parsed, used_model = gemini_client.generate_json(
+                    parsed, model_label, _provider = cloud_router.generate_json(
                         sys_prompt,
                         usr_prompt,
                         prefer_pro=prefer_pro,
                         max_output_tokens=cloud_tokens,
                     )
-                    active_model_label = f"Gemini ({used_model})"
+                    active_model_label = model_label
                     active_device_label = "cloud"
-                    active_quant_label = "multimodal-api"
+                    active_quant_label = "free-cloud-router"
                     return parsed
                 except Exception as exc:
-                    if self.settings.ai_provider == "gemini" and not self.settings.gemini_allow_local_fallback:
+                    if strict_cloud and not self.settings.gemini_allow_local_fallback:
                         raise
-                    logger.warning("Gemini LLM request failed (%s); falling back to local GPU LLM.", exc)
-                    use_cloud_gemini = False
+                    logger.warning("Free cloud AI router LLM failed (%s); falling back to local GPU LLM.", exc)
+                    use_cloud_router = False
 
             with get_gpu_coordinator().acquire("llm"):
                 self._ensure_loaded()
@@ -1629,9 +1693,9 @@ class LlmAnalysisEngine:
 
         from contextlib import nullcontext
 
-        gpu_ctx = nullcontext() if use_cloud_gemini else get_gpu_coordinator().acquire("llm")
+        gpu_ctx = nullcontext() if use_cloud_router else get_gpu_coordinator().acquire("llm")
         with gpu_ctx:
-            if not use_cloud_gemini:
+            if not use_cloud_router:
                 if progress_cb:
                     progress_cb(12, "loading_llm")
                 self._ensure_loaded()
@@ -1652,8 +1716,8 @@ class LlmAnalysisEngine:
             # 0. Arabic/Bilingual ASR Proofreading & Accuracy Correction (Generative Error Correction)
             if segments and "polish_transcript" in tasks:
                 _step_progress("polishing_transcript")
-                batch_size = 20 if use_cloud_gemini else 8
-                max_polish_segments = 160 if use_cloud_gemini else 48
+                batch_size = 20 if use_cloud_router else 8
+                max_polish_segments = 160 if use_cloud_router else 48
                 to_polish = segments[:max_polish_segments]
                 remainder = segments[max_polish_segments:]
                 polished_acc: list[AnalysisSegmentInput] = []
@@ -1697,14 +1761,14 @@ class LlmAnalysisEngine:
                 polished_segments = [*polished_acc, *remainder]
                 # Feed the cleaner, proofread transcript into every downstream task (explanation, mind map, quiz)!
                 segments = polished_segments
-                max_ctx = self.settings.gemini_max_input_chars if use_cloud_gemini else self.settings.llm_max_input_chars
+                max_ctx = self.settings.gemini_max_input_chars if use_cloud_router else self.settings.llm_max_input_chars
                 transcript_text = build_condensed_transcript(segments, max_chars=max_ctx)
                 completed_steps += 1
 
             # 1. Full AI Private-Tutor Lecture Explanation ("الشرح الذكي المفصّل للحصة")
             if segments and "explanation" in tasks:
                 _step_progress("generating_explanation")
-                exp_max_tokens = self.settings.gemini_max_output_tokens if use_cloud_gemini else min(self.settings.llm_max_new_tokens, 3200)
+                exp_max_tokens = self.settings.gemini_max_output_tokens if use_cloud_router else min(self.settings.llm_max_new_tokens, 3200)
                 if lang == "ar":
                     tutor_system = (
                         "أنت معلم خصوصي عربي خبير ومتمكن في منصة متفوق (Motafawweq AI — بمستوى Google NotebookLM). "
@@ -1904,8 +1968,9 @@ class LlmAnalysisEngine:
                         "2. **ممنوع وضع قوائم أو أسماء الأنواع داخل `summary`!** حقل `summary` مخصص حصرياً لتفسير **معنى وتعريف العقدة نفسها فقط** (ماذا تعني وكيف تعمل)، أما العناصر أو الأنواع التابعة لها فتخرج كأطفال في `children`.\n"
                         "3. إذا كان لأي نوع أو عنصر تفاصيل فرعية أو أمثلة أو معادلات في النص، أخرجها كأطفال تحته (مستوى 3 و 4 و 5).\n"
                         "4. التزم 100% بما ورد في النص المفرّغ فقط (ممنوع تأليف معلومات أو مواد من خارج النص)، وانقل المصطلحات الإنجليزية والأرقام والرموز بدقة.\n"
-                        "5. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص فقط.\n"
-                        "6. أرجع JSON object واحد صالح فقط بدون أي نص أو تعليق خارجه."
+                        "5. استنتج العنوان الرئيسي الحقيقي من المحتوى التعليمي نفسه — ممنوع تماماً استخدام أسماء ملفات مثل `photo_...` أو `IMG_...` أو رموز شريط الهاتف (الساعة 1:52، نسبة البطارية 70%، أرقام الصفحات 17/2).\n"
+                        "6. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص فقط.\n"
+                        "7. أرجع JSON object واحد صالح فقط بدون أي نص أو تعليق خارجه."
                     )
                 else:
                     graph_prompt = (
@@ -1920,7 +1985,8 @@ class LlmAnalysisEngine:
                         "2. `summary` is STRICTLY for explaining the MEANING/DEFINITION of THAT node itself — NEVER stuff comma-separated lists of types or sub-items into `summary`!\n"
                         "3. Branch sub-details, formulas, and examples into deeper levels (depth 3, 4, 5) whenever present in the text.\n"
                         "4. Stay 100% faithful to the provided text; preserve exact terms, numbers, and symbols verbatim. Use ONLY real [MM:SS] timestamps.\n"
-                        "5. Return ONLY one valid JSON object."
+                        "5. Derive the root label from the actual academic topic in the content — NEVER use camera filenames (e.g. photo_..., IMG_...) or phone status-bar artifacts (clock, battery %, gallery counters).\n"
+                        "6. Return ONLY one valid JSON object."
                     )
 
                 graph_payload = _invoke_json(system_prompt, graph_prompt, max_new_tokens=graph_max_tokens, prefer_pro=True)

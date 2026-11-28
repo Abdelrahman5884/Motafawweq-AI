@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.core.config import get_settings
 from app.core.gpu_manager import get_gpu_coordinator
+from app.services.cloud_router import get_cloud_router
 from app.services.gemini_service import get_gemini_client
 from app.services.llm_service import get_llm_engine
 from app.services.stt_service import get_stt_engine
@@ -19,12 +20,32 @@ def health_check() -> dict:
     stt_engine = get_stt_engine()
     llm_engine = get_llm_engine()
     gemini = get_gemini_client()
+    cloud_router = get_cloud_router()
     coordinator = get_gpu_coordinator()
+
+    router_snap = cloud_router.health_snapshot()
+    cloud_active = cloud_router.is_active
+    configured_cloud = router_snap["configured_providers"]
+    stt_cloud_active = cloud_active and any(p in ("gemini", "groq") for p in configured_cloud)
+    primary_cloud = configured_cloud[0] if configured_cloud else None
+
+    if primary_cloud == "groq":
+        primary_llm_label = f"Groq ({settings.groq_model})"
+        primary_stt_engine = "groq_whisper"
+    elif primary_cloud == "openrouter":
+        primary_llm_label = f"OpenRouter ({settings.openrouter_model})"
+        primary_stt_engine = stt_engine.active_engine
+    elif primary_cloud == "gemini":
+        primary_llm_label = f"Gemini ({settings.gemini_model})"
+        primary_stt_engine = "gemini"
+    else:
+        primary_llm_label = settings.llm_model
+        primary_stt_engine = stt_engine.active_engine
 
     return {
         "status": "ok",
         "service": "motafawweq-ai",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "provider": settings.active_provider_name,
         "capabilities": [
             "speech_to_text",
@@ -37,7 +58,11 @@ def health_check() -> dict:
             "student_coach",
             "image_ocr",
             "gemini_multimodal",
+            "free_cloud_router",
+            "groq_open_source",
+            "openrouter_free",
         ],
+        "cloud_router": router_snap,
         "gemini": {
             "active": gemini.is_active,
             "configured": gemini.is_configured,
@@ -54,13 +79,13 @@ def health_check() -> dict:
             "vram": coordinator.vram_snapshot(),
         },
         "stt": {
-            "active_provider": settings.active_provider_name,
+            "active_provider": settings.active_provider_name if stt_cloud_active else "local",
             "arabic_model": settings.stt_arabic_model,
             "multilingual_model": settings.stt_model,
-            "active_engine": "gemini" if gemini.is_active else stt_engine.active_engine,
-            "model_loaded": True if gemini.is_active else stt_engine.is_loaded,
-            "device": "cloud" if gemini.is_active else stt_engine.device,
-            "compute_type": "multimodal" if gemini.is_active else stt_engine.compute_type,
+            "active_engine": primary_stt_engine if stt_cloud_active else stt_engine.active_engine,
+            "model_loaded": True if stt_cloud_active else stt_engine.is_loaded,
+            "device": "cloud" if stt_cloud_active else stt_engine.device,
+            "compute_type": "cloud-api" if stt_cloud_active else stt_engine.compute_type,
             "gpu_name": stt_engine.gpu_name,
             "multilingual": settings.stt_multilingual,
             "vad_filter": settings.stt_vad_filter,
@@ -68,10 +93,10 @@ def health_check() -> dict:
         },
         "llm": {
             "active_provider": settings.active_provider_name,
-            "model": f"Gemini ({settings.gemini_model})" if gemini.is_active else settings.llm_model,
-            "model_loaded": True if gemini.is_active else llm_engine.is_loaded,
-            "device": "cloud" if gemini.is_active else llm_engine.device,
-            "quantization": "multimodal-api" if gemini.is_active else llm_engine.quantization,
+            "model": router_snap["last_used_model"] or primary_llm_label,
+            "model_loaded": True if cloud_active else llm_engine.is_loaded,
+            "device": "cloud" if cloud_active else llm_engine.device,
+            "quantization": "free-cloud-router" if cloud_active else llm_engine.quantization,
             "load_error": llm_engine.load_error,
         },
     }
