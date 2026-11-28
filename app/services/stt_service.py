@@ -818,6 +818,35 @@ class HybridSttEngine:
         context: str | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscribeResult:
+        # Cloud-First: Google Gemini Native Multimodal Audio (NotebookLM-grade Arabic/Egyptian + English accuracy)
+        if self.settings.use_gemini:
+            from app.services.gemini_service import get_gemini_client
+
+            gemini = get_gemini_client()
+            if gemini.is_configured:
+                try:
+                    if progress_cb:
+                        progress_cb(10, "loading_model", language, None, 0, None)
+                    return gemini.transcribe_audio_file(
+                        file_path,
+                        language=language,
+                        speaker=speaker,
+                        context=context,
+                        progress_cb=progress_cb,
+                    )
+                except Exception as exc:
+                    if self.settings.ai_provider == "gemini" and not self.settings.gemini_allow_local_fallback:
+                        raise
+                    logger.warning(
+                        "Gemini native audio STT failed (%s); falling back to local QwenCleo/Whisper engine.",
+                        exc,
+                    )
+            elif self.settings.ai_provider == "gemini":
+                raise RuntimeError(
+                    "AI_PROVIDER=gemini requires GEMINI_API_KEY in Motafawweq-ai/.env "
+                    "(get a free key at https://aistudio.google.com/apikey)."
+                )
+
         if progress_cb:
             progress_cb(8, "extracting_audio", None, None, 0, None)
 
@@ -908,6 +937,11 @@ class SttJobManager:
                 setattr(state, k, v)
             state.updated_at = time.time()
 
+    def _default_model_label(self) -> str:
+        if self.settings.active_provider_name == "gemini":
+            return f"Gemini ({self.settings.gemini_stt_model})"
+        return "QwenCleo-ASR + Whisper"
+
     def submit_file_job(
         self,
         temp_file_path: Path,
@@ -918,7 +952,7 @@ class SttJobManager:
     ) -> SttJobStatusResponse:
         self._prune_expired()
         job_id = uuid.uuid4().hex
-        state = _JobState(job_id=job_id, model="QwenCleo-ASR + Whisper")
+        state = _JobState(job_id=job_id, model=self._default_model_label())
         with self._lock:
             self._jobs[job_id] = state
 
@@ -942,7 +976,7 @@ class SttJobManager:
     ) -> SttJobStatusResponse:
         self._prune_expired()
         job_id = uuid.uuid4().hex
-        state = _JobState(job_id=job_id, model="QwenCleo-ASR + Whisper")
+        state = _JobState(job_id=job_id, model=self._default_model_label())
         with self._lock:
             self._jobs[job_id] = state
 

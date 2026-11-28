@@ -181,7 +181,25 @@ def _get_ocr_reader():
 
 
 def _extract_image_chunks(file_path: Path, max_chars: int) -> list[str]:
-    """Extract Arabic + English text from whiteboard/notebook/slide images via CPU EasyOCR."""
+    """Extract Arabic + English text from whiteboard/notebook/slide images.
+
+    Uses Google Gemini Native Vision first when configured (reads handwritten Arabic,
+    math/chemistry equations, and diagrams at NotebookLM quality), with seamless CPU EasyOCR fallback.
+    """
+    settings = get_settings()
+    if settings.use_gemini:
+        try:
+            from app.services.gemini_service import get_gemini_client
+
+            gemini = get_gemini_client()
+            if gemini.is_configured:
+                vision_text = _clean_doc_text(gemini.extract_visual_text(file_path))
+                if vision_text:
+                    paragraphs = [p.strip() for p in vision_text.split("\n") if p.strip()]
+                    return _chunk_paragraphs(paragraphs, max_chars=max_chars, target_chunk_size=750)
+        except Exception as exc:
+            logger.warning("Gemini Vision OCR failed (%s); falling back to local CPU EasyOCR.", exc)
+
     import numpy as np
     from PIL import Image, ImageOps
 
@@ -249,6 +267,20 @@ def extract_document_segments(
                 continue
             raw_chunks.append(page_text[: max_chars - total_chars])
             total_chars += len(page_text)
+
+        # If PDF is scanned images (0 selectable text), read it natively with Gemini Vision when available
+        if not raw_chunks and get_settings().use_gemini:
+            try:
+                from app.services.gemini_service import get_gemini_client
+
+                gemini = get_gemini_client()
+                if gemini.is_configured:
+                    vision_pdf_text = _clean_doc_text(gemini.extract_visual_text(file_path))
+                    if vision_pdf_text:
+                        paragraphs = [p.strip() for p in vision_pdf_text.split("\n") if p.strip()]
+                        raw_chunks = _chunk_paragraphs(paragraphs, max_chars=max_chars, target_chunk_size=750)
+            except Exception as exc:
+                logger.warning("Gemini scanned-PDF Vision fallback failed: %s", exc)
     elif suffix == ".docx":
         raw_chunks = _extract_docx_chunks(file_path, max_chars=max_chars)
     elif suffix == ".pptx":

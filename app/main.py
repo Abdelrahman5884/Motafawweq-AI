@@ -1,4 +1,4 @@
-"""Motafawweq AI FastAPI Application Entrypoint."""
+"""Motafawweq AI FastAPI Application Entrypoint (v3.0 — NotebookLM-Grade Gemini + Local Fallback)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,14 @@ async def lifespan(_app: FastAPI):
     configure_runtime_paths(hf_home=settings.hf_home, temp_dir=settings.ai_temp_dir)
     engine = get_stt_engine()
 
-    if settings.stt_preload_on_startup:
+    if settings.active_provider_name == "gemini":
+        logger.info(
+            "Motafawweq AI v3.0 ready — Active Provider: Google Gemini (model=%s, stt=%s, local_fallback=%s).",
+            settings.gemini_model,
+            settings.gemini_stt_model,
+            settings.gemini_allow_local_fallback,
+        )
+    elif settings.stt_preload_on_startup:
         def _warmup() -> None:
             try:
                 engine.ensure_loaded()
@@ -44,8 +51,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Motafawweq AI Service",
-    version="2.0.0",
-    description="Hybrid Egyptian-Arabic + Multilingual STT, NotebookLM Concept Maps, Chapters & Quiz AI.",
+    version="3.0.0",
+    description="NotebookLM-Grade Google Gemini Multimodal Engine (Arabic Audio, Vision OCR, Lecture Tutor Explanation & Deep Mind Maps) with Local Offline GPU/CPU Fallback.",
     lifespan=lifespan,
 )
 

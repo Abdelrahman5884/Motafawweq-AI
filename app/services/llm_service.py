@@ -1572,11 +1572,74 @@ class LlmAnalysisEngine:
                 "4. Output STRICTLY VALID JSON only, with no prose or markdown outside JSON."
             )
 
-        # Acquire GPU slot exclusively (auto-evicts QwenCleo-ASR / Whisper to guarantee 0 CUDA OOM)
-        with get_gpu_coordinator().acquire("llm"):
-            if progress_cb:
-                progress_cb(12, "loading_llm")
-            self._ensure_loaded()
+        # Acquire GPU slot ONLY when running locally; Cloud Gemini uses 0 MB GPU VRAM & 180K-char context!
+        from app.services.gemini_service import get_gemini_client
+
+        gemini_client = get_gemini_client()
+        if self.settings.ai_provider == "gemini" and not gemini_client.is_configured:
+            raise RuntimeError(
+                "AI_PROVIDER=gemini requires GEMINI_API_KEY in Motafawweq-ai/.env "
+                "(get a free key at https://aistudio.google.com/apikey)."
+            )
+
+        use_cloud_gemini = self.settings.use_gemini and gemini_client.is_configured
+        active_model_label = f"Gemini ({self.settings.gemini_model})" if use_cloud_gemini else self.settings.llm_model
+        active_device_label = "cloud" if use_cloud_gemini else self._device
+        active_quant_label = "multimodal-api" if use_cloud_gemini else self._quantization
+
+        if use_cloud_gemini and segments:
+            transcript_text = build_condensed_transcript(segments, max_chars=self.settings.gemini_max_input_chars)
+
+        def _invoke_json(
+            sys_prompt: str,
+            usr_prompt: str,
+            *,
+            max_new_tokens: int = 1200,
+            prefer_pro: bool = False,
+        ) -> dict | list | None:
+            nonlocal use_cloud_gemini, active_model_label, active_device_label, active_quant_label
+            if use_cloud_gemini:
+                try:
+                    cloud_tokens = min(
+                        max(max_new_tokens * 2, 2048),
+                        self.settings.gemini_max_output_tokens,
+                    )
+                    parsed, used_model = gemini_client.generate_json(
+                        sys_prompt,
+                        usr_prompt,
+                        prefer_pro=prefer_pro,
+                        max_output_tokens=cloud_tokens,
+                    )
+                    active_model_label = f"Gemini ({used_model})"
+                    active_device_label = "cloud"
+                    active_quant_label = "multimodal-api"
+                    return parsed
+                except Exception as exc:
+                    if self.settings.ai_provider == "gemini" and not self.settings.gemini_allow_local_fallback:
+                        raise
+                    logger.warning("Gemini LLM request failed (%s); falling back to local GPU LLM.", exc)
+                    use_cloud_gemini = False
+
+            with get_gpu_coordinator().acquire("llm"):
+                self._ensure_loaded()
+                active_model_label = self._active_model_id or self.settings.llm_model
+                active_device_label = self._device
+                active_quant_label = self._quantization
+                return self._generate_json(sys_prompt, usr_prompt, max_new_tokens=max_new_tokens)
+
+        from contextlib import nullcontext
+
+        gpu_ctx = nullcontext() if use_cloud_gemini else get_gpu_coordinator().acquire("llm")
+        with gpu_ctx:
+            if not use_cloud_gemini:
+                if progress_cb:
+                    progress_cb(12, "loading_llm")
+                self._ensure_loaded()
+                active_model_label = self._active_model_id or self.settings.llm_model
+                active_device_label = self._device
+                active_quant_label = self._quantization
+            elif progress_cb:
+                progress_cb(14, "loading_llm")
 
             completed_steps = 0
             total_steps = max(1, len(tasks))
@@ -1589,8 +1652,8 @@ class LlmAnalysisEngine:
             # 0. Arabic/Bilingual ASR Proofreading & Accuracy Correction (Generative Error Correction)
             if segments and "polish_transcript" in tasks:
                 _step_progress("polishing_transcript")
-                batch_size = 8
-                max_polish_segments = 48
+                batch_size = 20 if use_cloud_gemini else 8
+                max_polish_segments = 160 if use_cloud_gemini else 48
                 to_polish = segments[:max_polish_segments]
                 remainder = segments[max_polish_segments:]
                 polished_acc: list[AnalysisSegmentInput] = []
@@ -1628,34 +1691,35 @@ class LlmAnalysisEngine:
                         )
 
                     batch_tokens = min(self.settings.llm_max_new_tokens, max(900, sum(len(s.text) for s in batch) * 2))
-                    polish_payload = self._generate_json(system_prompt, polish_prompt, max_new_tokens=batch_tokens)
+                    polish_payload = _invoke_json(system_prompt, polish_prompt, max_new_tokens=batch_tokens)
                     polished_acc.extend(normalize_polished_batch(polish_payload, batch))
 
                 polished_segments = [*polished_acc, *remainder]
                 # Feed the cleaner, proofread transcript into every downstream task (explanation, mind map, quiz)!
                 segments = polished_segments
-                transcript_text = build_condensed_transcript(segments, max_chars=self.settings.llm_max_input_chars)
+                max_ctx = self.settings.gemini_max_input_chars if use_cloud_gemini else self.settings.llm_max_input_chars
+                transcript_text = build_condensed_transcript(segments, max_chars=max_ctx)
                 completed_steps += 1
 
             # 1. Full AI Private-Tutor Lecture Explanation ("الشرح الذكي المفصّل للحصة")
             if segments and "explanation" in tasks:
                 _step_progress("generating_explanation")
-                exp_max_tokens = min(self.settings.llm_max_new_tokens, 3200)
+                exp_max_tokens = self.settings.gemini_max_output_tokens if use_cloud_gemini else min(self.settings.llm_max_new_tokens, 3200)
                 if lang == "ar":
                     tutor_system = (
-                        "أنت معلم خصوصي عربي خبير ومتمكن في منصة متفوق (Motafawweq AI). "
-                        "مهمتك أن **تشرح المحاضرة أو الحصة للطالب شرحاً تعليمياً وافياً ومبسّطاً ومنظماً** بناءً على محتوى النص المفرّغ الفعلي فقط — "
+                        "أنت معلم خصوصي عربي خبير ومتمكن في منصة متفوق (Motafawweq AI — بمستوى Google NotebookLM). "
+                        "مهمتك أن **تشرح المحاضرة أو الحصة للطالب شرحاً تعليمياً وافياً وعميقاً ومبسّطاً ومنظماً** بناءً على محتوى النص المفرّغ الفعلي فقط — "
                         "وليس مجرد نسخ الكلام أو اختصاره في سطرين!\n"
                         "قواعد صارمة:\n"
                         "1. التزم 100% بالموضوعات والمفاهيم الواردة فعلياً في النص ولا تخترع مواد دراسية غير مذكورة.\n"
-                        "2. اكتب بلغة عربية فصحى سهلة وواضحة ومحببة للطالب، واشرح كل مصطلح إنجليزي بمعناه العربي المبسط.\n"
+                        "2. اكتب بلغة عربية فصحى سهلة وسلسة ومحببة للطالب، واشرح كل مصطلح إنجليزي بمعناه العربي المبسط مع كتابة المصطلح الإنجليزي بدقة.\n"
                         "3. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
                         "4. أخرج JSON object واحد صالح فقط بدون أي نص خارجه."
                     )
                     explain_prompt = (
                         f"معلومات الحصة: {context_header}\n\n"
                         f'النص الكامل المفرّغ للحصة (مصدرك الأساسي):\n"""\n{transcript_text}\n"""\n\n'
-                        "اشرح هذه الحصة للطالب بأسلوب معلم خبير بحيث يفهمها فهماً عميقاً دون الحاجة لإعادة سماعها كاملة.\n"
+                        "اشرح هذه الحصة للطالب بأسلوب معلم خبير (مثل Google NotebookLM) بحيث يفهمها فهماً عميقاً دون الحاجة لإعادة سماعها كاملة.\n"
                         "أرجع JSON object صالح فقط بهذا الهيكل:\n"
                         "{\n"
                         '  "overviewAr": "<تمهيد شيّق وواضح في 2-3 جمل يشرح للطالب فكرة الحصة الأساسية وأهميتها>",\n'
@@ -1681,11 +1745,11 @@ class LlmAnalysisEngine:
                         '  "takeawaySummaryAr": "<خلاصة سريعة مركزة لمراجعة الحصة كلها قبل الامتحان في 2-3 جمل>",\n'
                         '  "takeawaySummaryEn": "<Concise quick revision wrap-up>"\n'
                         "}\n"
-                        "قواعد: قسّم الحصة إلى 2 حتى 7 محاور شرح متسلسلة زمنياً حسب محتوى النص، واشرح كل محور بعمق ووضوح بدون اختصار مخلّ."
+                        "قواعد: قسّم الحصة إلى 2 حتى 8 محاور شرح متسلسلة زمنياً حسب محتوى النص، واشرح كل محور بعمق ووضوح بدون اختصار مخلّ."
                     )
                 else:
                     tutor_system = (
-                        "You are an expert private tutor on Motafawweq AI. Your job is to TEACH and EXPLAIN "
+                        "You are an expert private tutor on Motafawweq AI (Google NotebookLM quality). Your job is to TEACH and EXPLAIN "
                         "the entire lecture clearly and thoroughly to a student based strictly on the provided transcript — "
                         "not merely copy or compress it. Return STRICTLY VALID JSON only."
                     )
@@ -1693,13 +1757,13 @@ class LlmAnalysisEngine:
                         f"Lecture info: {context_header}\n\n"
                         f'Full lecture transcript:\n"""\n{transcript_text}\n"""\n\n'
                         "Explain this lecture thoroughly like a dedicated tutor so a student deeply understands every idea.\n"
-                        "Return STRICTLY VALID JSON with keys: overviewAr, overviewEn, sections (list of 2..7 objects with "
+                        "Return STRICTLY VALID JSON with keys: overviewAr, overviewEn, sections (list of 2..8 objects with "
                         "titleAr, titleEn, timestamp [MM:SS], explanationAr, explanationEn, keyPointsAr, keyPointsEn, "
                         "exampleOrAnalogyAr, exampleOrAnalogyEn), keyTerms (list of termAr, termEn, meaningAr, meaningEn), "
                         "examTipsAr, examTipsEn, takeawaySummaryAr, takeawaySummaryEn."
                     )
 
-                exp_payload = self._generate_json(tutor_system, explain_prompt, max_new_tokens=exp_max_tokens)
+                exp_payload = _invoke_json(tutor_system, explain_prompt, max_new_tokens=exp_max_tokens, prefer_pro=True)
                 explanation = normalize_lecture_explanation(
                     exp_payload,
                     segments,
@@ -1773,7 +1837,7 @@ class LlmAnalysisEngine:
                         )
                     )
 
-                payload = self._generate_json(system_prompt, user_prompt, max_new_tokens=700)
+                payload = _invoke_json(system_prompt, user_prompt, max_new_tokens=700)
                 if isinstance(payload, dict):
                     if want_summary:
                         summary_ar = clean_str(payload.get("summary_ar"), max_len=500) or None
@@ -1859,7 +1923,7 @@ class LlmAnalysisEngine:
                         "5. Return ONLY one valid JSON object."
                     )
 
-                graph_payload = self._generate_json(system_prompt, graph_prompt, max_new_tokens=graph_max_tokens)
+                graph_payload = _invoke_json(system_prompt, graph_prompt, max_new_tokens=graph_max_tokens, prefer_pro=True)
                 if isinstance(graph_payload, dict) and "concept_graph" in graph_payload:
                     graph_payload = graph_payload["concept_graph"]
                 concept_graph = normalize_concept_graph(
@@ -1908,7 +1972,7 @@ class LlmAnalysisEngine:
                         "rootCauseAr, rootCauseEn, actionTipAr, actionTipEn). Stay strictly grounded in the provided mistakes."
                     )
 
-                coach_payload = self._generate_json(system_prompt, coach_prompt, max_new_tokens=1100)
+                coach_payload = _invoke_json(system_prompt, coach_prompt, max_new_tokens=1100)
                 coach_report = normalize_coach_report(coach_payload, mistakes, lang)
                 completed_steps += 1
 
@@ -1994,7 +2058,7 @@ class LlmAnalysisEngine:
                             f"optionsAr (4 strings), optionsEn (4 strings), correctIndex (0..3), explanationAr, explanationEn."
                         )
 
-                quiz_payload = self._generate_json(system_prompt, quiz_prompt, max_new_tokens=1800)
+                quiz_payload = _invoke_json(system_prompt, quiz_prompt, max_new_tokens=1800)
                 raw_q = quiz_payload.get("questions") if isinstance(quiz_payload, dict) else quiz_payload
                 quiz_questions = normalize_quiz_questions(raw_q, segments, q_count, lang)
                 completed_steps += 1
@@ -2004,9 +2068,9 @@ class LlmAnalysisEngine:
 
         elapsed = round(time.perf_counter() - started, 2)
         return AnalysisResult(
-            model=self._active_model_id or self.settings.llm_model,
-            device=self._device,
-            quantization=self._quantization,
+            model=active_model_label,
+            device=active_device_label,
+            quantization=active_quant_label,
             language=lang,
             processing_seconds=elapsed,
             summary_ar=summary_ar,
