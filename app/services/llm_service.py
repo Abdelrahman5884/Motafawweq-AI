@@ -1,0 +1,1833 @@
+"""Local Bilingual EdTech Intelligence Engine (`Qwen/Qwen2.5-3B-Instruct`, 4-bit NF4).
+
+Powers:
+1. Chapter Indexing (`chapters`) — chronological timestamped study chapters grounded in transcript segments.
+2. NotebookLM Concept Graph (`concept_graph`) — hierarchical interactive concept tree with timestamps & summaries.
+3. Smart Practice Quiz (`quiz`) — exam-grade MCQs with 4 options, verified answer index, and scientific rationale.
+4. Executive Lecture Summary (`summary`) — concise bilingual study overview.
+
+Coordinates GPU VRAM with `HybridSttEngine` through `GpuCoordinator` so 6 GB RTX 4050 GPUs
+never experience CUDA Out-Of-Memory errors.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from app.core.config import Settings, get_settings
+from app.core.cuda_env import configure_runtime_paths
+from app.core.gpu_manager import get_gpu_coordinator
+from app.schemas.analysis import (
+    AnalysisJobCreateRequest,
+    AnalysisJobStatusResponse,
+    AnalysisResult,
+    AnalysisSegmentInput,
+    AnalysisTaskName,
+    ChapterItem,
+    ConceptGraphNode,
+    QuizQuestionItem,
+    StudentCoachReport,
+    StudentMistakeInput,
+    WeakAreaDiagnosisItem,
+)
+from app.services.document_loader import extract_document_segments
+
+logger = logging.getLogger(__name__)
+
+ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+MULTISPACE_RE = re.compile(r"\s+")
+OPTION_PREFIX_RE = re.compile(r"^(?:[أبجدهـa-dA-D1-4]\s*[\-\)\.\:]\s*)+")
+TOKEN_RE = re.compile(r"[\u0600-\u06FF]{2,}|[A-Za-z0-9]{2,}")
+ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
+
+PLACEHOLDER_LABELS = {
+    "exact topic of what was spoken",
+    "first spoken point",
+    "second spoken point",
+    "main lesson topic",
+    "main branch 1",
+    "main concept branch",
+    "sub-concept",
+    "العنوان الرئيسي للحصة",
+    "العنوان الفعلي لما يتحدث عنه التسجيل",
+    "المحور الأول من الكلام",
+    "المحور الثاني من الكلام",
+    "نقطة فرعية مذكورة في النص",
+    "مفهوم فرعي دقيق",
+}
+
+MAX_TREE_DEPTH = 6
+MAX_TREE_NODES = 120
+MAX_CHILDREN_PER_NODE = 12
+
+GROUP_LABEL_HINT_RE = re.compile(
+    r"(?:أنواع|انواع|أقسام|اقسام|مكونات|مكوّنات|عناصر|مراحل|خطوات|أمثلة|امثلة|"
+    r"أسباب|اسباب|خصائص|مميزات|عيوب|وظائف|شروط|طرق|قوانين|أنظمة|انظمة|فروع|"
+    r"تصنيفات|أجزاء|اجزاء|أشكال|اشكال|فوائد|نتائج|عوامل|مبادئ|استخدامات|تطبيقات|"
+    r"\b(?:types|kinds|categories|components|stages|steps|examples|causes|properties|"
+    r"features|methods|parts|laws|factors|benefits|uses|applications|branches)\b)",
+    re.IGNORECASE,
+)
+LIST_INTRO_RE = re.compile(
+    r"^(.*?)(?:\b(?:وهي|وهم|هي|تشمل|يشمل|تتضمن|يتضمن|تتكون من|يتكون من|تنقسم إلى|ينقسم إلى|"
+    r"تنقسم الى|ينقسم الى|مثل|منها|أهمها|اهمها|كالتالي|التالية|الآتية|على النحو التالي|"
+    r"includes?|such as|consists? of|divided into|are|namely)\s*[:：]?|[:：])\s*(.+)$",
+    re.IGNORECASE,
+)
+NUMBERED_ITEM_RE = re.compile(r"(?:^|\s)(?:\d+[\-\)\.]|[أبجدهوز]\s*[\-\)\.]|[\u2022•\-])\s+")
+LEADING_ORDINAL_RE = re.compile(
+    r"^(?:أولاً|اولا|ثانياً|ثانيا|ثالثاً|ثالثا|رابعاً|رابعا|خامساً|خامسا|سادساً|سادسا|"
+    r"\d+\s*[\-\)\.\:]|[\u2022•\-]\s*|و(?=(?:ال|[A-Za-z])))\s*",
+    re.IGNORECASE,
+)
+ITEM_COLON_DEF_RE = re.compile(r"^([^:：\-—]{2,70}?)\s*(?:[:：]|—|\s-\s)\s*(.{6,})$")
+ITEM_PAREN_DEF_RE = re.compile(r"^([^()]{2,65}?)\s*\(([^()]{6,180})\)\s*$")
+
+
+def _normalize_token(tok: str) -> str:
+    t = ARABIC_DIACRITICS_RE.sub("", tok.lower().strip())
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    t = t.replace("ة", "ه").replace("ى", "ي")
+    # Strip common Arabic definite article "ال" for stem matching
+    if len(t) > 4 and t.startswith("ال"):
+        t = t[2:]
+    return t
+
+
+def extract_content_tokens(text: str) -> set[str]:
+    return {_normalize_token(m) for m in TOKEN_RE.findall(text or "") if len(m) >= 2}
+
+
+def compute_grounding_score(generated_text: str, transcript_tokens: set[str]) -> float:
+    """Measure fraction of generated tokens grounded in the actual spoken transcript."""
+    gen_tokens = extract_content_tokens(generated_text)
+    if not gen_tokens or not transcript_tokens:
+        return 1.0
+    hits = 0
+    for gt in gen_tokens:
+        if gt in transcript_tokens:
+            hits += 1
+        elif len(gt) >= 4 and any(gt in tt or tt in gt for tt in transcript_tokens if len(tt) >= 4):
+            hits += 1
+    return hits / len(gen_tokens)
+
+
+def collect_tree_text(node: ConceptGraphNode) -> str:
+    parts = [node.labelAr or "", node.labelEn or "", node.summaryAr or ""]
+    for ch in node.children:
+        parts.append(collect_tree_text(ch))
+    return " ".join(parts)
+
+
+def build_grounded_fallback_tree(
+    segments: list[AnalysisSegmentInput],
+    lesson_title: str,
+    lang: str,
+) -> ConceptGraphNode:
+    """Construct a 100%-faithful concept tree directly from actual spoken clauses."""
+    clauses: list[tuple[int, str]] = []
+    for seg in segments:
+        raw_parts = [p.strip() for p in re.split(r"[،,.!?؟\n]+", seg.text) if len(p.strip()) >= 4]
+        if len(raw_parts) <= 1 and len(seg.text.split()) >= 8:
+            # Split unpunctuated ASR speech cleanly on natural Arabic/English discourse boundaries
+            raw_parts = [
+                p.strip()
+                for p in re.split(r"\s+(?:و(?:لكن|بعدين|أطلع|اطلع|اركب)?|ولا|بس|ثم|and|then|but)\s+", seg.text)
+                if len(p.strip()) >= 4
+            ]
+        if raw_parts:
+            for part in raw_parts:
+                clauses.append((seg.start_seconds, part))
+        elif seg.text.strip():
+            clauses.append((seg.start_seconds, seg.text.strip()))
+
+    root_label = (
+        clean_str(lesson_title, max_len=80)
+        if lesson_title and len(lesson_title.strip()) >= 2
+        else ("ملخص محتوى التسجيل" if lang == "ar" else "Recording Overview")
+    )
+    children: list[ConceptGraphNode] = []
+    for idx, (secs, text) in enumerate(clauses[:18], start=1):
+        lbl = clean_str(text, max_len=75)
+        children.append(
+            ConceptGraphNode(
+                id=f"node-{idx + 1}",
+                label=lbl,
+                labelAr=lbl,
+                labelEn=lbl,
+                summaryAr=clean_str(text, max_len=240),
+                startSeconds=secs,
+                timestamp=format_seconds(secs),
+                children=[],
+            )
+        )
+
+    return ConceptGraphNode(
+        id="root-1",
+        label=root_label,
+        labelAr=root_label,
+        labelEn=root_label,
+        summaryAr=clean_str(" ".join(s.text for s in segments[:2]), max_len=220) if segments else None,
+        startSeconds=0,
+        timestamp="00:00",
+        children=children,
+    )
+
+
+def format_seconds(seconds: int) -> str:
+    safe = max(0, int(seconds))
+    hours, rem = divmod(safe, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def parse_timestamp_seconds(value: object, fallback: int = 0) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0, int(round(value)))
+    raw = str(value or "").strip()
+    if not raw:
+        return max(0, fallback)
+    if raw.isdigit():
+        return max(0, int(raw))
+    parts = raw.split(":")
+    try:
+        nums = [int(float(p.strip())) for p in parts]
+    except ValueError:
+        return max(0, fallback)
+    if any(n < 0 for n in nums):
+        return max(0, fallback)
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return max(0, fallback)
+
+
+def detect_primary_language(text: str, hint: str | None = None) -> str:
+    clean_hint = (hint or "").strip().lower()
+    if clean_hint and clean_hint not in ("auto", "detect", "any"):
+        return clean_hint[:8]
+    ar_count = len(ARABIC_CHAR_RE.findall(text))
+    lat_count = len(LATIN_CHAR_RE.findall(text))
+    if ar_count >= 12 or (ar_count > 0 and ar_count >= lat_count * 0.25):
+        return "ar"
+    return "en"
+
+
+def clean_str(val: object, max_len: int = 240, default: str = "") -> str:
+    text = MULTISPACE_RE.sub(" ", str(val or "")).strip()
+    if not text:
+        return default
+    return text[:max_len]
+
+
+def extract_json_payload(raw_text: str) -> dict | list | None:
+    """Robustly parse JSON from an LLM response even when wrapped in prose or markdown fences."""
+    if not raw_text:
+        return None
+
+    candidates: list[str] = []
+    fence_match = CODE_FENCE_RE.search(raw_text)
+    if fence_match:
+        candidates.append(fence_match.group(1).strip())
+    candidates.append(raw_text.strip())
+
+    # Locate outermost JSON object or array
+    first_obj = raw_text.find("{")
+    last_obj = raw_text.rfind("}")
+    if first_obj != -1 and last_obj > first_obj:
+        candidates.append(raw_text[first_obj : last_obj + 1])
+
+    first_arr = raw_text.find("[")
+    last_arr = raw_text.rfind("]")
+    if first_arr != -1 and last_arr > first_arr:
+        candidates.append(raw_text[first_arr : last_arr + 1])
+
+    for cand in candidates:
+        cleaned = TRAILING_COMMA_RE.sub(r"\1", cand).strip()
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except json.JSONDecodeError:
+            # Strip stray control characters inside strings and retry once
+            sanitized = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", cleaned)
+            try:
+                parsed = json.loads(sanitized)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+
+    return None
+
+
+def prepare_segments(
+    segments: list[AnalysisSegmentInput],
+    raw_text: str | None = None,
+) -> list[AnalysisSegmentInput]:
+    """Normalize input segments or split raw text into timestamped study paragraphs."""
+    normalized: list[AnalysisSegmentInput] = []
+    for seg in segments:
+        txt = clean_str(seg.text, max_len=3500)
+        if not txt:
+            continue
+        start_s = max(0, int(seg.start_seconds or 0))
+        end_s = max(start_s, int(seg.end_seconds or start_s))
+        ts = seg.timestamp or format_seconds(start_s)
+        normalized.append(
+            AnalysisSegmentInput(
+                start_seconds=start_s,
+                end_seconds=end_s,
+                timestamp=ts,
+                speaker=seg.speaker,
+                text=txt,
+            )
+        )
+
+    if normalized:
+        normalized.sort(key=lambda s: s.start_seconds)
+        return normalized
+
+    cleaned_raw = (raw_text or "").strip()
+    if not cleaned_raw:
+        return []
+
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", cleaned_raw) if p.strip()]
+    if len(paragraphs) == 1 and len(paragraphs[0]) > 500:
+        sentences = re.split(r"(?<=[.!؟?])\s+", paragraphs[0])
+        paragraphs = []
+        buf = ""
+        for sent in sentences:
+            if len(buf) + len(sent) > 420 and buf:
+                paragraphs.append(buf.strip())
+                buf = sent
+            else:
+                buf = f"{buf} {sent}".strip()
+        if buf:
+            paragraphs.append(buf.strip())
+
+    for idx, para in enumerate(paragraphs[:200]):
+        start_s = idx * 30
+        normalized.append(
+            AnalysisSegmentInput(
+                start_seconds=start_s,
+                end_seconds=start_s + 28,
+                timestamp=format_seconds(start_s),
+                text=para[:3500],
+            )
+        )
+    return normalized
+
+
+def build_condensed_transcript(
+    segments: list[AnalysisSegmentInput],
+    max_chars: int = 12000,
+) -> str:
+    """Format timestamped transcript covering the full timeline within the LLM context budget."""
+    lines = [
+        f"[{seg.timestamp or format_seconds(seg.start_seconds)}] {seg.text}"
+        for seg in segments
+    ]
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+
+    # Evenly sample across the full timeline so start, middle, and end are all represented
+    total = len(lines)
+    budget_per_line = max(120, max_chars // max(1, min(total, 65)))
+    stride = max(1, total // 65)
+    sampled: list[str] = []
+    used = 0
+    for idx in range(0, total, stride):
+        line = lines[idx][:budget_per_line]
+        if used + len(line) + 1 > max_chars:
+            break
+        sampled.append(line)
+        used += len(line) + 1
+    if (total - 1) % stride != 0 and used + len(lines[-1][:budget_per_line]) <= max_chars:
+        sampled.append(lines[-1][:budget_per_line])
+    return "\n".join(sampled)
+
+
+def snap_to_segment_timestamp(
+    candidate_secs: int,
+    segments: list[AnalysisSegmentInput],
+    max_duration: int,
+) -> int:
+    """Anchor an LLM-produced timestamp to the closest valid transcript segment timestamp."""
+    if not segments:
+        return max(0, min(candidate_secs, max_duration)) if max_duration > 0 else max(0, candidate_secs)
+    clamped = max(0, candidate_secs)
+    if max_duration > 0:
+        clamped = min(clamped, max_duration)
+    best = min(segments, key=lambda s: abs(s.start_seconds - clamped))
+    return best.start_seconds
+
+
+def count_tree_nodes(node: ConceptGraphNode | None) -> int:
+    if node is None:
+        return 0
+    return 1 + sum(count_tree_nodes(child) for child in node.children)
+
+
+def normalize_chapters(
+    raw_items: object,
+    segments: list[AnalysisSegmentInput],
+    duration_seconds: int,
+    lesson_title: str,
+    lang: str,
+) -> list[ChapterItem]:
+    """Validate, timestamp-ground, sort, and deduplicate chapters; fallback deterministically if empty."""
+    parsed_list = raw_items if isinstance(raw_items, list) else []
+    max_dur = max(
+        duration_seconds,
+        max((s.end_seconds for s in segments), default=0),
+    )
+
+    chapters: list[ChapterItem] = []
+    seen_starts: set[int] = set()
+
+    for idx, item in enumerate(parsed_list):
+        if not isinstance(item, dict):
+            continue
+        title_ar = clean_str(
+            item.get("title_ar") or item.get("titleAr") or item.get("title"),
+            max_len=160,
+        )
+        title_en = clean_str(
+            item.get("title_en") or item.get("titleEn") or item.get("title") or title_ar,
+            max_len=160,
+        )
+        if not title_ar and not title_en:
+            continue
+        if not title_ar:
+            title_ar = title_en
+        if not title_en:
+            title_en = title_ar
+
+        raw_ts = item.get("start_seconds")
+        if raw_ts is None:
+            raw_ts = item.get("startSeconds")
+        if raw_ts is None:
+            raw_ts = item.get("timestamp")
+
+        secs = parse_timestamp_seconds(raw_ts, fallback=0)
+        secs = snap_to_segment_timestamp(secs, segments, max_dur)
+
+        # Avoid duplicate chapters at identical timestamps
+        if secs in seen_starts and len(segments) > len(seen_starts):
+            continue
+        seen_starts.add(secs)
+
+        chapters.append(
+            ChapterItem(
+                id=f"ch-{idx + 1}",
+                title_ar=title_ar,
+                title_en=title_en,
+                start_seconds=secs,
+                timestamp=format_seconds(secs),
+            )
+        )
+
+    chapters.sort(key=lambda c: c.start_seconds)
+    chapters = chapters[:12]
+
+    # Deterministic fallback so chapters are ALWAYS meaningful even for short clips
+    if not chapters and segments:
+        target_count = min(5, max(1, len(segments)))
+        step = max(1, len(segments) // target_count)
+        for idx, seg_idx in enumerate(range(0, len(segments), step)):
+            if len(chapters) >= target_count:
+                break
+            seg = segments[seg_idx]
+            snippet = clean_str(seg.text, max_len=64)
+            fallback_ar = (
+                f"{lesson_title or 'الجزء'} — {snippet}"
+                if idx == 0 and lesson_title
+                else (snippet or f"المحور {idx + 1}")
+            )[:120]
+            fallback_en = (
+                fallback_ar
+                if lang == "en"
+                else f"Section {idx + 1}: {snippet[:48]}"
+            )[:120]
+            chapters.append(
+                ChapterItem(
+                    id=f"ch-{idx + 1}",
+                    title_ar=fallback_ar,
+                    title_en=fallback_en,
+                    start_seconds=seg.start_seconds,
+                    timestamp=format_seconds(seg.start_seconds),
+                )
+            )
+
+    for idx, ch in enumerate(chapters, start=1):
+        ch.id = f"ch-{idx}"
+
+    return chapters
+
+
+def _split_enumerated_items(list_segment: str) -> list[str]:
+    """Split a numbered, bulleted, or comma-separated enumeration into clean distinct items."""
+    text = (list_segment or "").strip().rstrip(".،؛;")
+    if not text:
+        return []
+
+    # 1. Explicit numbered/bulleted items (e.g. "1- أ 2- ب 3- ج")
+    if len(NUMBERED_ITEM_RE.findall(text)) >= 2:
+        raw_parts = NUMBERED_ITEM_RE.split(text)
+    # 2. Comma / Arabic comma / semicolon separated items (keep parentheticals intact)
+    elif any(sep in text for sep in ("،", ",", "؛", ";")):
+        raw_parts = []
+        buf: list[str] = []
+        paren_depth = 0
+        for ch in text:
+            if ch in "([":
+                paren_depth += 1
+            elif ch in ")]" and paren_depth > 0:
+                paren_depth -= 1
+            if paren_depth == 0 and ch in ("،", ",", "؛", ";"):
+                raw_parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            raw_parts.append("".join(buf))
+    else:
+        return []
+
+    # Handle trailing Arabic "و..." or English "and ..." inside last comma-split segment
+    expanded_parts: list[str] = []
+    for idx, part in enumerate(raw_parts):
+        p = part.strip().strip(".،؛; ")
+        if not p:
+            continue
+        if idx == len(raw_parts) - 1 and len(raw_parts) >= 2:
+            # Strip leading Arabic conjunction "و " / "و" before final item (e.g. "والذكاء الفائق")
+            if p.startswith("و "):
+                p = p[2:].strip()
+            elif p.startswith("وال") and len(p) > 4:
+                p = p[1:].strip()
+            elif p.lower().startswith("and "):
+                p = p[4:].strip()
+        p = LEADING_ORDINAL_RE.sub("", p).strip().strip(".،؛; ")
+        if 2 <= len(p) <= 140:
+            expanded_parts.append(p)
+
+    # Deduplicate while preserving order
+    unique: list[str] = []
+    seen: set[str] = set()
+    for item in expanded_parts:
+        key = _normalize_token(item)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+
+    return unique
+
+
+def _split_item_name_and_meaning(item: str, parent_label: str, lang: str) -> tuple[str, str]:
+    """Separate an enumerated item's title from its inline meaning/definition if present."""
+    m_colon = ITEM_COLON_DEF_RE.match(item)
+    if m_colon:
+        name = clean_str(m_colon.group(1), max_len=85)
+        meaning = clean_str(m_colon.group(2), max_len=240)
+        if name and meaning:
+            return name, meaning
+
+    m_paren = ITEM_PAREN_DEF_RE.match(item)
+    if m_paren:
+        name = clean_str(m_paren.group(1), max_len=85)
+        meaning = clean_str(m_paren.group(2), max_len=240)
+        if name and meaning:
+            return name, meaning
+
+    name = clean_str(item, max_len=85)
+    fallback_meaning = (
+        f"أحد عناصر «{parent_label}» المذكورة في الشرح."
+        if lang == "ar"
+        else f"Part of \"{parent_label}\" covered in the lecture."
+    )
+    return name, fallback_meaning
+
+
+def expand_enumerated_summaries(
+    root: ConceptGraphNode,
+    lang: str,
+) -> ConceptGraphNode:
+    """Turn lists/types/steps trapped inside leaf descriptions into real child branch nodes."""
+    node_counter = [count_tree_nodes(root)]
+
+    def _visit(node: ConceptGraphNode, depth: int) -> None:
+        # Recurse into existing children first
+        for child in list(node.children):
+            _visit(child, depth + 1)
+
+        if depth >= MAX_TREE_DEPTH or node_counter[0] >= MAX_TREE_NODES:
+            return
+
+        summary = (node.summaryAr or "").strip()
+        if not summary or len(summary) < 10:
+            return
+
+        # Only auto-expand when this node has NO children yet (or very few compared to an explicit list)
+        if len(node.children) > 0:
+            return
+
+        parent_label = node.labelAr or node.label or ""
+        is_group_label = bool(GROUP_LABEL_HINT_RE.search(parent_label))
+
+        intro_text = ""
+        list_candidate = ""
+        m_intro = None
+        numbered_matches = list(NUMBERED_ITEM_RE.finditer(summary))
+        if len(numbered_matches) >= 2:
+            first_num_pos = numbered_matches[0].start()
+            if first_num_pos > 0:
+                intro_text = clean_str(summary[:first_num_pos], max_len=180).rstrip(":： ")
+            list_candidate = summary[first_num_pos:].strip()
+        else:
+            m_intro = LIST_INTRO_RE.match(summary)
+            if m_intro:
+                intro_text = clean_str(m_intro.group(1), max_len=180).rstrip(":： ")
+                list_candidate = m_intro.group(2).strip()
+            elif is_group_label:
+                list_candidate = summary
+
+        if not list_candidate:
+            return
+
+        items = _split_enumerated_items(list_candidate)
+        # Require at least 2 distinct concise items (and avoid splitting long prose sentences accidentally)
+        if len(items) < 2 or len(items) > MAX_CHILDREN_PER_NODE:
+            return
+        if not is_group_label and not m_intro and len(numbered_matches) < 2 and any(len(it.split()) > 12 for it in items):
+            return
+
+        parent_norm = _normalize_token(parent_label)
+        added_children: list[ConceptGraphNode] = []
+        for raw_item in items:
+            if node_counter[0] >= MAX_TREE_NODES:
+                break
+            name, meaning = _split_item_name_and_meaning(raw_item, parent_label, lang)
+            if not name or _normalize_token(name) == parent_norm:
+                continue
+            node_counter[0] += 1
+            added_children.append(
+                ConceptGraphNode(
+                    id=f"node-exp-{node_counter[0]}",
+                    label=name,
+                    labelAr=name,
+                    labelEn=name,
+                    summaryAr=meaning,
+                    startSeconds=node.startSeconds,
+                    timestamp=node.timestamp,
+                    children=[],
+                )
+            )
+
+        if len(added_children) >= 2:
+            node.children = added_children
+            # Keep parent's description focused strictly on the parent's meaning, NOT repeating the list
+            if intro_text and len(intro_text) >= 12:
+                node.summaryAr = intro_text
+            else:
+                node.summaryAr = (
+                    f"ينقسم مفهوم «{parent_label}» إلى {len(added_children)} فروع رئيسية موضحة في الخريطة."
+                    if lang == "ar"
+                    else f"\"{parent_label}\" branches into {len(added_children)} specific items shown on the map."
+                )
+
+    _visit(root, 1)
+    return root
+
+
+def collapse_redundant_wrappers(root: ConceptGraphNode) -> ConceptGraphNode:
+    """Eliminate duplicate single-child wrapper nodes where parent and child share the same label."""
+    def _clean(node: ConceptGraphNode) -> None:
+        for child in node.children:
+            _clean(child)
+
+        # Collapse A -> A -> [B, C] into A -> [B, C]
+        while len(node.children) == 1:
+            only_child = node.children[0]
+            if not only_child.children:
+                break
+            if _normalize_token(node.labelAr or node.label) == _normalize_token(only_child.labelAr or only_child.label):
+                if (not node.summaryAr or len(node.summaryAr) < 12) and only_child.summaryAr:
+                    node.summaryAr = only_child.summaryAr
+                node.children = only_child.children
+            else:
+                break
+
+    _clean(root)
+    return root
+
+
+def normalize_concept_graph(
+    raw_tree: object,
+    segments: list[AnalysisSegmentInput],
+    duration_seconds: int,
+    lesson_title: str,
+    lang: str,
+) -> ConceptGraphNode:
+    """Sanitize and bound hierarchical NotebookLM tree; build grounded fallback if needed."""
+    max_dur = max(
+        duration_seconds,
+        max((s.end_seconds for s in segments), default=0),
+    )
+    counter = [0]
+
+    def _walk(node_obj: dict, depth: int) -> ConceptGraphNode | None:
+        if depth > MAX_TREE_DEPTH or counter[0] >= MAX_TREE_NODES:
+            return None
+        counter[0] += 1
+        node_idx = counter[0]
+
+        label_ar = clean_str(
+            node_obj.get("labelAr")
+            or node_obj.get("label_ar")
+            or node_obj.get("label")
+            or node_obj.get("title"),
+            max_len=120,
+        )
+        label_en = clean_str(
+            node_obj.get("labelEn")
+            or node_obj.get("label_en")
+            or node_obj.get("label")
+            or label_ar,
+            max_len=120,
+        )
+        # Reject unreplaced template placeholder strings (e.g. "First spoken point")
+        if label_ar.lower().strip() in PLACEHOLDER_LABELS or (label_ar.startswith("<") and label_ar.endswith(">")):
+            label_ar = ""
+        if label_en.lower().strip() in PLACEHOLDER_LABELS or (label_en.startswith("<") and label_en.endswith(">")):
+            label_en = ""
+
+        summary_ar = clean_str(
+            node_obj.get("summaryAr")
+            or node_obj.get("summary_ar")
+            or node_obj.get("summary")
+            or node_obj.get("description"),
+            max_len=240,
+        ) or None
+
+        if not label_ar and not label_en:
+            if summary_ar:
+                label_ar = clean_str(summary_ar, max_len=64)
+                label_en = label_ar
+            else:
+                return None
+        if not label_ar:
+            label_ar = label_en
+        if not label_en:
+            label_en = label_ar
+
+        raw_ts = node_obj.get("startSeconds")
+        if raw_ts is None:
+            raw_ts = node_obj.get("start_seconds")
+        if raw_ts is None:
+            raw_ts = node_obj.get("timestamp")
+        secs = 0 if depth == 1 else snap_to_segment_timestamp(
+            parse_timestamp_seconds(raw_ts, fallback=0),
+            segments,
+            max_dur,
+        )
+
+        children: list[ConceptGraphNode] = []
+        raw_children = node_obj.get("children")
+        if isinstance(raw_children, list) and depth < MAX_TREE_DEPTH:
+            for ch in raw_children[:MAX_CHILDREN_PER_NODE]:
+                if isinstance(ch, dict):
+                    built = _walk(ch, depth + 1)
+                    if built is not None:
+                        children.append(built)
+
+        return ConceptGraphNode(
+            id="root-1" if depth == 1 else f"node-{node_idx}",
+            label=label_ar if lang == "ar" else label_en,
+            labelAr=label_ar,
+            labelEn=label_en,
+            summaryAr=summary_ar,
+            startSeconds=secs,
+            timestamp=format_seconds(secs),
+            children=children,
+        )
+
+    if isinstance(raw_tree, dict):
+        built_root = _walk(raw_tree, 1)
+        if built_root is not None:
+            # Anti-hallucination guard: verify generated concepts actually match the transcript
+            transcript_tokens = extract_content_tokens(" ".join(s.text for s in segments))
+            tree_text = collect_tree_text(built_root)
+            grounding = compute_grounding_score(tree_text, transcript_tokens)
+            if grounding >= 0.14 or len(transcript_tokens) < 4:
+                return collapse_redundant_wrappers(expand_enumerated_summaries(built_root, lang))
+            logger.warning(
+                "Detected off-topic concept graph (grounding=%.2f); falling back to transcript-grounded tree.",
+                grounding,
+            )
+
+    # Deterministic 100%-faithful fallback grounded directly in spoken transcript clauses
+    return collapse_redundant_wrappers(
+        expand_enumerated_summaries(build_grounded_fallback_tree(segments, lesson_title, lang), lang)
+    )
+
+
+def normalize_quiz_questions(
+    raw_items: object,
+    segments: list[AnalysisSegmentInput],
+    quiz_count: int,
+    lang: str,
+) -> list[QuizQuestionItem]:
+    """Validate MCQs (exactly 4 options, valid answer index 0..3, scientific explanation)."""
+    parsed_list = raw_items if isinstance(raw_items, list) else []
+    questions: list[QuizQuestionItem] = []
+
+    for idx, item in enumerate(parsed_list):
+        if not isinstance(item, dict):
+            continue
+        q_ar = clean_str(
+            item.get("questionAr") or item.get("question_ar") or item.get("question"),
+            max_len=360,
+        )
+        q_en = clean_str(
+            item.get("questionEn") or item.get("question_en") or item.get("question") or q_ar,
+            max_len=360,
+        )
+        if not q_ar and not q_en:
+            continue
+        if not q_ar:
+            q_ar = q_en
+        if not q_en:
+            q_en = q_ar
+
+        opts_ar_raw = item.get("optionsAr") or item.get("options_ar") or item.get("options") or []
+        opts_en_raw = item.get("optionsEn") or item.get("options_en") or opts_ar_raw
+        if not isinstance(opts_ar_raw, list) or len(opts_ar_raw) < 4:
+            continue
+
+        opts_ar = [
+            OPTION_PREFIX_RE.sub("", clean_str(o, max_len=180, default=f"الاختيار {i + 1}")).strip()
+            or f"الاختيار {i + 1}"
+            for i, o in enumerate(opts_ar_raw[:4])
+        ]
+        if isinstance(opts_en_raw, list) and len(opts_en_raw) >= 4:
+            opts_en = [
+                OPTION_PREFIX_RE.sub("", clean_str(o, max_len=180, default=opts_ar[i])).strip()
+                or opts_ar[i]
+                for i, o in enumerate(opts_en_raw[:4])
+            ]
+        else:
+            opts_en = list(opts_ar)
+
+        raw_correct = item.get("correctIndex")
+        if raw_correct is None:
+            raw_correct = item.get("correct_index", 0)
+        try:
+            correct_idx = int(raw_correct)
+        except (TypeError, ValueError):
+            correct_idx = 0
+        correct_idx = max(0, min(3, correct_idx))
+
+        exp_ar = clean_str(
+            item.get("explanationAr") or item.get("explanation_ar") or item.get("explanation"),
+            max_len=400,
+            default=f"الإجابة الصحيحة هي: {opts_ar[correct_idx]}." if lang == "ar" else f"Correct answer: {opts_en[correct_idx]}.",
+        )
+        exp_en = clean_str(
+            item.get("explanationEn") or item.get("explanation_en") or item.get("explanation") or exp_ar,
+            max_len=400,
+            default=f"Correct answer: {opts_en[correct_idx]}.",
+        )
+
+        raw_ts = item.get("startSeconds") if item.get("startSeconds") is not None else item.get("timestamp")
+        start_secs = parse_timestamp_seconds(raw_ts, fallback=0) if raw_ts is not None else None
+        if start_secs is not None and segments:
+            start_secs = snap_to_segment_timestamp(start_secs, segments, max((s.end_seconds for s in segments), default=0))
+
+        questions.append(
+            QuizQuestionItem(
+                id=f"ai-q-{len(questions) + 1}",
+                questionAr=q_ar,
+                questionEn=q_en,
+                optionsAr=opts_ar,
+                optionsEn=opts_en,
+                correctIndex=correct_idx,
+                explanationAr=exp_ar,
+                explanationEn=exp_en,
+                startSeconds=start_secs,
+                timestamp=format_seconds(start_secs) if start_secs is not None else None,
+            )
+        )
+
+        if len(questions) >= quiz_count:
+            break
+
+    return questions
+
+
+def build_mistakes_context(mistakes: list[StudentMistakeInput], max_chars: int = 8000) -> str:
+    """Format a student's real exam mistakes concisely for strictly grounded AI diagnosis."""
+    lines: list[str] = []
+    used = 0
+    for idx, m in enumerate(mistakes[:20], start=1):
+        parts = [f"#{idx} [{m.subject or m.exam_title or 'عام'}] السؤال: {clean_str(m.question, 260)}"]
+        if m.student_answer:
+            parts.append(f"إجابة الطالب الخاطئة: {clean_str(m.student_answer, 140)}")
+        if m.correct_answer:
+            parts.append(f"الإجابة الصحيحة: {clean_str(m.correct_answer, 140)}")
+        if m.explanation:
+            parts.append(f"التفسير المرجعي: {clean_str(m.explanation, 200)}")
+        block = " | ".join(parts)
+        if used + len(block) + 1 > max_chars:
+            break
+        lines.append(block)
+        used += len(block) + 1
+    return "\n".join(lines)
+
+
+def normalize_coach_report(
+    raw_payload: object,
+    mistakes: list[StudentMistakeInput],
+    lang: str,
+) -> StudentCoachReport:
+    """Validate AI weak-area diagnosis output with deterministic grounded fallback."""
+    data = raw_payload if isinstance(raw_payload, dict) else {}
+
+    overview_ar = clean_str(
+        data.get("overviewAr") or data.get("overview_ar") or data.get("overview"),
+        max_len=450,
+    )
+    overview_en = clean_str(
+        data.get("overviewEn") or data.get("overview_en") or data.get("overview") or overview_ar,
+        max_len=450,
+    )
+
+    raw_plan_ar = data.get("revisionPlanAr") or data.get("revision_plan_ar") or data.get("revision_plan") or []
+    raw_plan_en = data.get("revisionPlanEn") or data.get("revision_plan_en") or raw_plan_ar
+    plan_ar = [clean_str(p, max_len=220) for p in raw_plan_ar[:5] if clean_str(p)] if isinstance(raw_plan_ar, list) else []
+    plan_en = [clean_str(p, max_len=220) for p in raw_plan_en[:5] if clean_str(p)] if isinstance(raw_plan_en, list) else []
+
+    raw_diags = data.get("diagnoses") or data.get("weak_areas") or []
+    diagnoses: list[WeakAreaDiagnosisItem] = []
+    if isinstance(raw_diags, list):
+        for idx, item in enumerate(raw_diags[:8]):
+            if not isinstance(item, dict):
+                continue
+            topic_ar = clean_str(item.get("topicAr") or item.get("topic_ar") or item.get("topic"), max_len=140)
+            topic_en = clean_str(item.get("topicEn") or item.get("topic_en") or item.get("topic") or topic_ar, max_len=140)
+            if not topic_ar and not topic_en:
+                continue
+            if not topic_ar:
+                topic_ar = topic_en
+            if not topic_en:
+                topic_en = topic_ar
+
+            sev_raw = str(item.get("severity") or "high").lower().strip()
+            severity = sev_raw if sev_raw in ("high", "medium", "low") else "high"
+            subject_ar = clean_str(
+                item.get("subjectAr") or item.get("subject_ar") or item.get("subject"),
+                max_len=100,
+                default=(mistakes[min(idx, len(mistakes) - 1)].subject or mistakes[min(idx, len(mistakes) - 1)].exam_title or "مراجعة عامة") if mistakes else "مراجعة عامة",
+            )
+            cause_ar = clean_str(
+                item.get("rootCauseAr") or item.get("root_cause_ar") or item.get("rootCause"),
+                max_len=320,
+                default="خلط مفاهيمي يحتاج إلى مراجعة دقيقة للفرق بين الإجابة المختارة والإجابة الصحيحة.",
+            )
+            cause_en = clean_str(
+                item.get("rootCauseEn") or item.get("root_cause_en") or item.get("rootCause") or cause_ar,
+                max_len=320,
+            )
+            tip_ar = clean_str(
+                item.get("actionTipAr") or item.get("action_tip_ar") or item.get("actionTip"),
+                max_len=320,
+                default="أعد مراجعة القاعدة الأساسية وحل 3 أسئلة تطبيقية مشابهة لتثبيت الفكرة.",
+            )
+            tip_en = clean_str(
+                item.get("actionTipEn") or item.get("action_tip_en") or item.get("actionTip") or tip_ar,
+                max_len=320,
+            )
+            diagnoses.append(
+                WeakAreaDiagnosisItem(
+                    id=f"diag-{len(diagnoses) + 1}",
+                    topicAr=topic_ar,
+                    topicEn=topic_en,
+                    subjectAr=subject_ar,
+                    severity=severity,  # type: ignore[arg-type]
+                    rootCauseAr=cause_ar,
+                    rootCauseEn=cause_en,
+                    actionTipAr=tip_ar,
+                    actionTipEn=tip_en,
+                )
+            )
+
+    # Deterministic fallback grounded directly in the actual student mistakes
+    if not diagnoses and mistakes:
+        for idx, m in enumerate(mistakes[:5]):
+            topic = clean_str(m.question, max_len=95)
+            subj = clean_str(m.subject or m.exam_title, max_len=100, default="اختبار سابق")
+            cause = (
+                f"اخترت «{m.student_answer}» بينما الإجابة الصحيحة هي «{m.correct_answer}»."
+                if m.student_answer and m.correct_answer
+                else (clean_str(m.explanation, 240) or "يحتاج هذا المفهوم إلى تثبيت إضافي قبل الاختبار القادم.")
+            )
+            tip = clean_str(m.explanation, 240) or "راجع الشرح المرتبط بهذا السؤال ثم أعد حله ضمن الكويز العلاجي."
+            diagnoses.append(
+                WeakAreaDiagnosisItem(
+                    id=f"diag-{idx + 1}",
+                    topicAr=topic,
+                    topicEn=topic,
+                    subjectAr=subj,
+                    severity="high" if idx < 2 else "medium",
+                    rootCauseAr=cause,
+                    rootCauseEn=cause,
+                    actionTipAr=tip,
+                    actionTipEn=tip,
+                )
+            )
+
+    if not overview_ar:
+        overview_ar = (
+            f"تم تحليل {len(mistakes)} خطأ من امتحاناتك السابقة وتحديد {len(diagnoses)} نقطة تركيز رئيسية لرفع مستواك سريعاً."
+            if mistakes
+            else "أداؤك مستقر حالياً ولا توجد أخطاء متكررة تستدعي تدخلاً فورياً."
+        )
+    if not overview_en:
+        overview_en = (
+            f"Analyzed {len(mistakes)} past exam mistakes and prioritized {len(diagnoses)} key focus areas."
+            if mistakes
+            else "Your performance is steady with no recurring mistakes detected."
+        )
+
+    if not plan_ar:
+        plan_ar = [
+            "راجع سبب الخطأ في كل سؤال وحدد الفرق الجوهري بين إجابتك والإجابة الصحيحة.",
+            "ابدأ الكويز العلاجي الذكي للتدرب على أسئلة جديدة تقيس نفس المفاهيم.",
+            "أعد حل الأسئلة الصعبة في بنك الأخطاء بعد 24 ساعة لضمان التثبيت.",
+        ]
+    if not plan_en:
+        plan_en = list(plan_ar) if lang == "ar" else [
+            "Review why each selected choice differed from the correct concept.",
+            "Complete the AI remediation quiz targeting these exact topics.",
+            "Re-test yourself from the Mistake Bank after 24 hours to lock in retention.",
+        ]
+
+    return StudentCoachReport(
+        overviewAr=overview_ar,
+        overviewEn=overview_en,
+        revisionPlanAr=plan_ar,
+        revisionPlanEn=plan_en,
+        diagnoses=diagnoses,
+    )
+
+
+ProgressCallback = Callable[[int, str], None]
+
+
+class LlmAnalysisEngine:
+    """VRAM-coordinated local Qwen2.5-3B-Instruct 4-bit NF4 engine for EdTech content generation."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        configure_runtime_paths(
+            hf_home=self.settings.hf_home,
+            temp_dir=self.settings.ai_temp_dir,
+        )
+        self._model_lock = threading.Lock()
+        self._model = None
+        self._tokenizer = None
+        self._device: str = "cpu"
+        self._quantization: str = "4bit"
+        self._load_error: str | None = None
+
+        get_gpu_coordinator().register("llm", self.release_gpu)
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    @property
+    def quantization(self) -> str:
+        return self._quantization
+
+    @property
+    def load_error(self) -> str | None:
+        return self._load_error
+
+    def release_gpu(self) -> bool:
+        """Unload LLM weights cleanly when STT needs the GPU."""
+        with self._model_lock:
+            released = False
+            if self._model is not None:
+                del self._model
+                self._model = None
+                released = True
+            if self._tokenizer is not None:
+                del self._tokenizer
+                self._tokenizer = None
+                released = True
+            if released:
+                gc.collect()
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                        torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+                get_gpu_coordinator().mark_released("llm")
+            return released
+
+    def _ensure_loaded(self) -> tuple[object, object]:
+        if self._model is not None and self._tokenizer is not None:
+            return self._model, self._tokenizer
+
+        with self._model_lock:
+            if self._model is not None and self._tokenizer is not None:
+                return self._model, self._tokenizer
+
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+            configure_runtime_paths(
+                hf_home=self.settings.hf_home,
+                temp_dir=self.settings.ai_temp_dir,
+            )
+
+            started = time.perf_counter()
+            model_id = self.settings.llm_model
+            use_cuda = self.settings.llm_device in ("auto", "cuda") and torch.cuda.is_available()
+
+            logger.info("Loading local LLM '%s' (cuda=%s)...", model_id, use_cuda)
+            tokenizer = AutoTokenizer.from_pretrained(model_id)
+
+            if use_cuda:
+                free_b, _ = torch.cuda.mem_get_info(0)
+                free_mib = free_b / (1024 * 1024)
+                logger.info("CUDA free VRAM before LLM load: %.0f MiB", free_mib)
+
+                is_prequantized = "bnb-4bit" in model_id.lower() or "bnb-8bit" in model_id.lower()
+                if is_prequantized and free_mib >= 2200:
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        device_map={"": 0},
+                    )
+                    self._device = "cuda"
+                    self._quantization = "nf4-4bit"
+                elif self.settings.llm_quantization == "4bit" and free_mib >= 2400:
+                    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                    bnb = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_compute_dtype=compute_dtype,
+                        bnb_4bit_use_double_quant=True,
+                    )
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        quantization_config=bnb,
+                        device_map={"": 0},
+                    )
+                    self._device = "cuda"
+                    self._quantization = "nf4-4bit"
+                elif free_mib >= 2400:
+                    bnb = BitsAndBytesConfig(load_in_8bit=True)
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        quantization_config=bnb,
+                        device_map={"": 0},
+                    )
+                    self._device = "cuda"
+                    self._quantization = "int8"
+                else:
+                    logger.warning("Low GPU VRAM (%.0f MiB); loading LLM on CPU.", free_mib)
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        dtype=torch.float32,
+                        device_map="cpu",
+                    )
+                    self._device = "cpu"
+                    self._quantization = "float32"
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_id,
+                    dtype=torch.float32,
+                    device_map="cpu",
+                )
+                self._device = "cpu"
+                self._quantization = "float32"
+
+            model.eval()
+            self._model = model
+            self._tokenizer = tokenizer
+            self._load_error = None
+            logger.info(
+                "LLM '%s' ready in %.2fs (device=%s, quant=%s)",
+                model_id,
+                time.perf_counter() - started,
+                self._device,
+                self._quantization,
+            )
+            return self._model, self._tokenizer
+
+    def _generate_json(self, system_prompt: str, user_prompt: str, max_new_tokens: int = 1200) -> dict | list | None:
+        import torch
+
+        model, tokenizer = self._ensure_loaded()
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        prompt_text = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = tokenizer([prompt_text], return_tensors="pt")
+        target_device = "cuda:0" if self._device == "cuda" else "cpu"
+        inputs = {k: v.to(target_device) for k, v in inputs.items()}
+
+        with torch.inference_mode():
+            output_ids = model.generate(
+                **inputs,
+                max_new_tokens=min(max_new_tokens, self.settings.llm_max_new_tokens),
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                repetition_penalty=1.05,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+
+        generated = output_ids[0][inputs["input_ids"].shape[1] :]
+        decoded = tokenizer.decode(generated, skip_special_tokens=True).strip()
+        return extract_json_payload(decoded)
+
+    def _build_context_header(self, req: AnalysisJobCreateRequest, lang: str) -> str:
+        # Deliberately omit Subject/Grade metadata so off-subject or casual recordings
+        # NEVER hallucinate unrelated textbook content (e.g., Biology microbes).
+        parts = []
+        if req.duration_seconds > 0:
+            parts.append(f"Duration: {format_seconds(req.duration_seconds)} ({req.duration_seconds}s)")
+        parts.append(f"Spoken Language: {'Arabic (keep English terms verbatim)' if lang == 'ar' else lang}")
+        return " | ".join(parts)
+
+    def analyze(
+        self,
+        req: AnalysisJobCreateRequest,
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> AnalysisResult:
+        started = time.perf_counter()
+        segments = prepare_segments(req.segments, req.raw_text)
+        mistakes = list(req.mistakes or [])
+        if not segments and not mistakes:
+            raise ValueError("No transcript segments, document text, or student mistakes provided for analysis.")
+
+        transcript_text = build_condensed_transcript(segments, max_chars=self.settings.llm_max_input_chars) if segments else ""
+        mistakes_text = build_mistakes_context(mistakes) if mistakes else ""
+        lang = detect_primary_language(transcript_text or mistakes_text, req.language)
+        context_header = self._build_context_header(req, lang)
+        tasks = list(dict.fromkeys(req.tasks))
+
+        chapters: list[ChapterItem] = []
+        concept_graph: ConceptGraphNode | None = None
+        quiz_questions: list[QuizQuestionItem] = []
+        summary_ar: str | None = None
+        summary_en: str | None = None
+        coach_report: StudentCoachReport | None = None
+
+        if lang == "ar":
+            system_prompt = (
+                "أنت محرك تحليل ذكي فائق الدقة (Motafawweq AI). "
+                "مهمتك استخراج البيانات من النص المفرّغ الفعلي فقط بنسبة تطابق 100%.\n"
+                "قواعد صارمة لا يجوز مخالفتها:\n"
+                "1. التزم حصرياً بما قيل فعلياً في النص المفرّغ. ممنوع تماماً اختراع أي معلومة أو موضوع أو مادة دراسية غير مذكورة صراحة في النص.\n"
+                "2. انقل الأسماء العلمية والأماكن والأرقام والمصطلحات الإنجليزية بدقة كما وردت في النص بدون تحريف.\n"
+                "3. استخدم فقط التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
+                "4. أخرج JSON صالح فقط بدون أي نص أو شرح خارجه."
+            )
+        else:
+            system_prompt = (
+                "You are Motafawweq AI, a strictly faithful transcript analysis engine. "
+                "Your sole source of truth is the actual spoken transcript provided by the user.\n"
+                "STRICT RULES:\n"
+                "1. Extract ONLY topics, facts, actions, and details EXPLICITLY SPOKEN in the transcript. "
+                "NEVER invent school subjects, textbook facts, or anything not said by the speaker.\n"
+                "2. Copy names, numbers, and technical terms verbatim from the transcript.\n"
+                "3. Use ONLY real [MM:SS] timestamps present in the transcript.\n"
+                "4. Output STRICTLY VALID JSON only, with no prose or markdown outside JSON."
+            )
+
+        # Acquire GPU slot exclusively (auto-evicts QwenCleo-ASR / Whisper to guarantee 0 CUDA OOM)
+        with get_gpu_coordinator().acquire("llm"):
+            if progress_cb:
+                progress_cb(12, "loading_llm")
+            self._ensure_loaded()
+
+            completed_steps = 0
+            total_steps = max(1, len(tasks))
+
+            def _step_progress(stage: str, offset: float = 0.2) -> None:
+                if progress_cb:
+                    pct = min(94, 18 + int(((completed_steps + offset) / total_steps) * 74))
+                    progress_cb(pct, stage)
+
+            # 1. Chapters + Summary (fast combined pass when both or chapters requested)
+            if segments and ("chapters" in tasks or "summary" in tasks):
+                _step_progress("generating_chapters")
+                want_chapters = "chapters" in tasks
+                want_summary = "summary" in tasks
+                target_chapters = min(8, max(1, min(len(segments), max(2, req.duration_seconds // 180 + 2))))
+
+                if lang == "ar":
+                    user_prompt = (
+                        f"معلومات التسجيل: {context_header}\n\n"
+                        f'النص الفعلي المفرّغ من التسجيل (مصدرك الوحيد):\n"""\n{transcript_text}\n"""\n\n'
+                        f"أرجع JSON object صالح فقط مطابق لما قيل فعلياً في النص بدون أي تأليف:\n"
+                        f"{{\n"
+                        + (
+                            '  "summary_ar": "<ملخص دقيق في جملتين لما قيل فعلياً في النص>",\n'
+                            '  "summary_en": "<Concise English summary of what was actually spoken>",\n'
+                            if want_summary
+                            else ""
+                        )
+                        + (
+                            '  "chapters": [\n'
+                            '    {"title_ar": "<عنوان دقيق لهذا الجزء من الكلام>", "title_en": "<Short English title>", "timestamp": "00:00"}\n'
+                            "  ]\n"
+                            if want_chapters
+                            else ""
+                        )
+                        + "}\n"
+                        + (
+                            f"قواعد: استخرج من 1 إلى {target_chapters} فصول حسب عدد المواضيع الفعلية في النص فقط، وبتوقيتات [MM:SS] حقيقية من النص."
+                            if want_chapters
+                            else ""
+                        )
+                    )
+                else:
+                    user_prompt = (
+                        f"Recording info: {context_header}\n\n"
+                        f'Actual spoken transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
+                        f"Return strictly valid JSON faithfully matching what was actually spoken:\n"
+                        f"{{\n"
+                        + (
+                            '  "summary_ar": "<ملخص دقيق بالعربية لما قيل فعلياً>",\n'
+                            '  "summary_en": "<Concise 1-2 sentence summary of what was actually spoken>",\n'
+                            if want_summary
+                            else ""
+                        )
+                        + (
+                            '  "chapters": [\n'
+                            '    {"title_ar": "<عنوان عربي مطابق>", "title_en": "<Exact chapter title from speech>", "timestamp": "00:00"}\n'
+                            "  ]\n"
+                            if want_chapters
+                            else ""
+                        )
+                        + "}\n"
+                        + (
+                            f"Rules: Extract 1 to {target_chapters} chronological chapters matching ONLY the actual spoken topics using real [MM:SS] timestamps."
+                            if want_chapters
+                            else ""
+                        )
+                    )
+
+                payload = self._generate_json(system_prompt, user_prompt, max_new_tokens=700)
+                if isinstance(payload, dict):
+                    if want_summary:
+                        summary_ar = clean_str(payload.get("summary_ar"), max_len=500) or None
+                        summary_en = clean_str(payload.get("summary_en"), max_len=500) or None
+                    if want_chapters:
+                        chapters = normalize_chapters(
+                            payload.get("chapters"),
+                            segments,
+                            req.duration_seconds,
+                            req.title,
+                            lang,
+                        )
+                elif want_chapters:
+                    chapters = normalize_chapters(payload, segments, req.duration_seconds, req.title, lang)
+
+                if want_summary and not summary_ar and segments:
+                    summary_ar = clean_str(segments[0].text, max_len=240)
+                if want_chapters:
+                    completed_steps += 1
+                if want_summary:
+                    completed_steps += 1
+
+            # 2. NotebookLM Interactive Concept Graph (Detailed Multi-Level Tree — Never Compressed)
+            if segments and "concept_graph" in tasks:
+                _step_progress("generating_concept_graph")
+                # Generous token budget so multi-level detailed trees NEVER get truncated or summarized
+                graph_max_tokens = min(self.settings.llm_max_new_tokens, max(1600, len(transcript_text) * 3))
+
+                if lang == "ar":
+                    graph_prompt = (
+                        f'النص الفعلي المفرّغ من المحاضرة/المرفقات (مصدرك الوحيد والحصري):\n"""\n{transcript_text}\n"""\n\n'
+                        "حوّل كل محتوى النص أعلاه إلى **خريطة مفاهيم شجرية تفصيلية وشاملة جداً** (بأسلوب NotebookLM) بدون أي اختصار!\n"
+                        "هيكل JSON المتداخل المطلوب (3 إلى 5 مستويات عمق حسب النص):\n"
+                        "{\n"
+                        '  "label": "<العنوان الرئيسي الفعلي للمحاضرة>",\n'
+                        '  "summary": "<تعريف/معنى هذا العنوان الرئيسي فقط في جملة واضحة>",\n'
+                        '  "timestamp": "00:00",\n'
+                        '  "children": [\n'
+                        "    {\n"
+                        '      "label": "<محور أو تصنيف رئيسي مثل: أنواع كذا / مكونات كذا / مراحل كذا>",\n'
+                        '      "summary": "<معنى أو وظيفة هذا المحور فقط — لا تكتب أسماء الأنواع هنا!>",\n'
+                        '      "timestamp": "00:00",\n'
+                        '      "children": [\n'
+                        "        {\n"
+                        '          "label": "<اسم النوع الأول أو الخطوة الأولى أو المثال الأول بدقة>",\n'
+                        '          "summary": "<معنى/شرح هذا النوع أو العنصر المحدد فقط>",\n'
+                        '          "timestamp": "00:00",\n'
+                        '          "children": [\n'
+                        '            {"label": "<تفصيل فرعي أو خاصية أو مثال تابع له إن وُجد>", "summary": "<معنى هذا التفصيل>", "timestamp": "00:00", "children": []}\n'
+                        "          ]\n"
+                        "        },\n"
+                        "        {\n"
+                        '          "label": "<اسم النوع الثاني بدقة>",\n'
+                        '          "summary": "<معنى/شرح النوع الثاني فقط>",\n'
+                        '          "timestamp": "00:00",\n'
+                        '          "children": []\n'
+                        "        }\n"
+                        "      ]\n"
+                        "    }\n"
+                        "  ]\n"
+                        "}\n\n"
+                        "قواعد صارمة لا يجوز مخالفتها أبداً:\n"
+                        "1. **ممنوع الاختصار نهائياً!** كل نوع، قسم، مكون، مرحلة، خطوة، سبب، خاصية، قانون، أو مثال مذكور في النص يجب أن يخرج كعقدة فرعية مستقلة (child node) باسمه الحقيقي داخل `children`.\n"
+                        "2. **ممنوع وضع قوائم أو أسماء الأنواع داخل `summary`!** حقل `summary` مخصص حصرياً لتفسير **معنى وتعريف العقدة نفسها فقط** (ماذا تعني وكيف تعمل)، أما العناصر أو الأنواع التابعة لها فتخرج كأطفال في `children`.\n"
+                        "3. إذا كان لأي نوع أو عنصر تفاصيل فرعية أو أمثلة أو معادلات في النص، أخرجها كأطفال تحته (مستوى 3 و 4 و 5).\n"
+                        "4. التزم 100% بما ورد في النص المفرّغ فقط (ممنوع تأليف معلومات أو مواد من خارج النص)، وانقل المصطلحات الإنجليزية والأرقام والرموز بدقة.\n"
+                        "5. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص فقط.\n"
+                        "6. أرجع JSON object واحد صالح فقط بدون أي نص أو تعليق خارجه."
+                    )
+                else:
+                    graph_prompt = (
+                        f'Actual lecture/attachment transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
+                        "Convert ALL content above into a **rich, detailed, multi-level NotebookLM JSON mind map** — DO NOT summarize or compress lists!\n"
+                        "Required nested JSON schema (3 to 5 levels deep):\n"
+                        '{"label": "<Main Lecture Topic>", "summary": "<Definition/meaning of the main topic ONLY>", "timestamp": "00:00", '
+                        '"children": [{"label": "<Category e.g. Types of X / Components / Stages>", "summary": "<What this category means ONLY — NEVER list the types here!>", "timestamp": "00:00", '
+                        '"children": [{"label": "<Exact Name of Type 1 / Step 1 / Example 1>", "summary": "<Meaning/explanation of Type 1 ONLY>", "timestamp": "00:00", "children": []}]}]}\n\n'
+                        "STRICT RULES:\n"
+                        "1. NEVER compress or abbreviate! Every single type, category, component, stage, step, cause, formula, rule, or example mentioned in the text MUST branch out as its own child node inside `children`.\n"
+                        "2. `summary` is STRICTLY for explaining the MEANING/DEFINITION of THAT node itself — NEVER stuff comma-separated lists of types or sub-items into `summary`!\n"
+                        "3. Branch sub-details, formulas, and examples into deeper levels (depth 3, 4, 5) whenever present in the text.\n"
+                        "4. Stay 100% faithful to the provided text; preserve exact terms, numbers, and symbols verbatim. Use ONLY real [MM:SS] timestamps.\n"
+                        "5. Return ONLY one valid JSON object."
+                    )
+
+                graph_payload = self._generate_json(system_prompt, graph_prompt, max_new_tokens=graph_max_tokens)
+                if isinstance(graph_payload, dict) and "concept_graph" in graph_payload:
+                    graph_payload = graph_payload["concept_graph"]
+                concept_graph = normalize_concept_graph(
+                    graph_payload,
+                    segments,
+                    req.duration_seconds,
+                    req.title,
+                    lang,
+                )
+                completed_steps += 1
+
+            # 3. Student AI Coach (Weak-Area Diagnosis & Personalized Revision Plan)
+            if "student_coach" in tasks and mistakes:
+                _step_progress("diagnosing_weak_areas")
+                if lang == "ar":
+                    coach_prompt = (
+                        f"أخطاء الطالب الحقيقية في الامتحانات السابقة:\n\"\"\"\n{mistakes_text}\n\"\"\"\n\n"
+                        "أنت معلم خبير في منصة متفوق (Motafawweq). حلّل أخطاء الطالب أعلاه بدقة واستخرج الأسباب الجذرية لكل خطأ وخطة علاجية عملية.\n"
+                        "أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                        "{\n"
+                        '  "overviewAr": "ملخص تشخيصي واضح في جملتين لأبرز نقاط الضعف التي ظهرت في أخطاء الطالب",\n'
+                        '  "overviewEn": "Concise 2-sentence English diagnostic overview",\n'
+                        '  "revisionPlanAr": ["الخطوة الأولى العملية للمراجعة", "الخطوة الثانية", "الخطوة الثالثة"],\n'
+                        '  "revisionPlanEn": ["Step 1", "Step 2", "Step 3"],\n'
+                        '  "diagnoses": [\n'
+                        "    {\n"
+                        '      "topicAr": "المفهوم الذي أخطأ فيه الطالب",\n'
+                        '      "topicEn": "Weak concept in English",\n'
+                        '      "subjectAr": "المادة أو الامتحان",\n'
+                        '      "severity": "high",\n'
+                        '      "rootCauseAr": "سبب الخطأ الدقيق ولماذا الإجابة الصحيحة مختلفة عن اختيار الطالب",\n'
+                        '      "rootCauseEn": "Clear root-cause explanation",\n'
+                        '      "actionTipAr": "نصيحة مذاكرة محددة لتجنب هذا الخطأ مستقبلاً",\n'
+                        '      "actionTipEn": "Actionable study tip"\n'
+                        "    }\n"
+                        "  ]\n"
+                        "}\n"
+                        "قواعد صارمة: التزم حصرياً بالأخطاء المذكورة أعلاه فقط بدون اختراع مواد أخرى. قيمة severity إما high أو medium أو low."
+                    )
+                else:
+                    coach_prompt = (
+                        f'Student real exam mistakes:\n"""\n{mistakes_text}\n"""\n\n'
+                        "You are an expert tutor on Motafawweq. Diagnose the exact misconceptions above and build an actionable 3-step revision plan.\n"
+                        "Return STRICTLY VALID JSON with keys: overviewAr, overviewEn, revisionPlanAr (list of 3 strings), "
+                        "revisionPlanEn (list of 3 strings), diagnoses (list of objects with topicAr, topicEn, subjectAr, severity in high|medium|low, "
+                        "rootCauseAr, rootCauseEn, actionTipAr, actionTipEn). Stay strictly grounded in the provided mistakes."
+                    )
+
+                coach_payload = self._generate_json(system_prompt, coach_prompt, max_new_tokens=1100)
+                coach_report = normalize_coach_report(coach_payload, mistakes, lang)
+                completed_steps += 1
+
+            # 4. Smart Practice Quiz (MCQs from lecture transcript OR targeted remediation from student mistakes)
+            if "quiz" in tasks:
+                _step_progress("generating_quiz")
+                q_count = max(2, min(12, int(req.quiz_count or self.settings.llm_default_quiz_count)))
+                if segments:
+                    if lang == "ar":
+                        quiz_prompt = (
+                            f"بيانات الحصة: {context_header}\n\n"
+                            f"نص التفريغ المؤقت:\n{transcript_text}\n\n"
+                            f"المطلوب: أنشئ بالضبط {q_count} أسئلة اختيار من متعدد (MCQ) مختلفة ومغطية لكل أجزاء النص.\n"
+                            f"أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                            f'{{\n'
+                            f'  "questions": [\n'
+                            f'    {{\n'
+                            f'      "questionAr": "نص السؤال الأول بالعربية",\n'
+                            f'      "questionEn": "Question 1 in English",\n'
+                            f'      "optionsAr": ["اختيار 1", "اختيار 2", "اختيار 3", "اختيار 4"],\n'
+                            f'      "optionsEn": ["Choice 1", "Choice 2", "Choice 3", "Choice 4"],\n'
+                            f'      "correctIndex": 0,\n'
+                            f'      "explanationAr": "تفسير علمي مختصر للإجابة الصحيحة من النص",\n'
+                            f'      "explanationEn": "Brief rationale from the lecture",\n'
+                            f'      "timestamp": "00:00"\n'
+                            f"    }}\n"
+                            f"  ]\n"
+                            f"}}\n"
+                            f"قواعد صارمة:\n"
+                            f"- يجب أن تحتوي مصفوفة questions على {q_count} عناصر بالضبط (وليس سؤالاً واحداً).\n"
+                            f"- كل سؤال له 4 اختيارات مختلفة تماماً بدون حروف ترقيم مثل (أ -) في البداية.\n"
+                            f"- correctIndex رقم صحيح من 0 إلى 3 ويطابق الاختيار الصحيح فعلياً.\n"
+                            f"- انقل المصطلحات العلمية والأسماء بدقة كما وردت في النص."
+                        )
+                    else:
+                        quiz_prompt = (
+                            f"Lesson metadata: {context_header}\n\n"
+                            f"Timestamped transcript:\n{transcript_text}\n\n"
+                            f"Return STRICTLY VALID JSON containing {q_count} exam-level multiple-choice questions strictly grounded in the lecture:\n"
+                            f'{{\n'
+                            f'  "questions": [\n'
+                            f'    {{\n'
+                            f'      "questionAr": "Arabic question text",\n'
+                            f'      "questionEn": "Clear English question text",\n'
+                            f'      "optionsAr": ["Option A", "Option B", "Option C", "Option D"],\n'
+                            f'      "optionsEn": ["Option A", "Option B", "Option C", "Option D"],\n'
+                            f'      "correctIndex": 0,\n'
+                            f'      "explanationAr": "Explanation of why the answer is correct",\n'
+                            f'      "explanationEn": "Clear explanation of the correct answer",\n'
+                            f'      "timestamp": "00:00"\n'
+                            f"    }}\n"
+                            f"  ]\n"
+                            f"}}\n"
+                            f"Rules: Exactly 4 distinct options per question, correctIndex integer in 0..3."
+                        )
+                else:
+                    # Targeted remediation MCQ drill generated specifically from student's mistake bank
+                    if lang == "ar":
+                        quiz_prompt = (
+                            f"أخطاء الطالب السابقة (المفاهيم المطلوب علاجها):\n\"\"\"\n{mistakes_text}\n\"\"\"\n\n"
+                            f"المطلوب: أنشئ بالضبط {q_count} أسئلة اختيار من متعدد (MCQ) تدريبية علاجية تقيس فهم الطالب لهذه المفاهيم وتساعده على تجنب نفس الأخطاء.\n"
+                            f"أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                            f'{{\n'
+                            f'  "questions": [\n'
+                            f'    {{\n'
+                            f'      "questionAr": "نص السؤال التدريبي العلاجي بالعربية",\n'
+                            f'      "questionEn": "Targeted remediation question in English",\n'
+                            f'      "optionsAr": ["اختيار 1", "اختيار 2", "اختيار 3", "اختيار 4"],\n'
+                            f'      "optionsEn": ["Choice 1", "Choice 2", "Choice 3", "Choice 4"],\n'
+                            f'      "correctIndex": 0,\n'
+                            f'      "explanationAr": "شرح مبسط يوضح سبب صحة الإجابة ويزيل اللبس",\n'
+                            f'      "explanationEn": "Clear explanation addressing the misconception"\n'
+                            f"    }}\n"
+                            f"  ]\n"
+                            f"}}\n"
+                            f"قواعد صارمة: {q_count} أسئلة بالضبط، 4 اختيارات مختلفة لكل سؤال بدون حروف ترقيم، وcorrectIndex بين 0 و 3."
+                        )
+                    else:
+                        quiz_prompt = (
+                            f'Student past mistakes to remediate:\n"""\n{mistakes_text}\n"""\n\n'
+                            f"Create exactly {q_count} targeted remediation multiple-choice questions testing the exact concepts missed above. "
+                            f"Return STRICTLY VALID JSON with a 'questions' list where each item has questionAr, questionEn, "
+                            f"optionsAr (4 strings), optionsEn (4 strings), correctIndex (0..3), explanationAr, explanationEn."
+                        )
+
+                quiz_payload = self._generate_json(system_prompt, quiz_prompt, max_new_tokens=1800)
+                raw_q = quiz_payload.get("questions") if isinstance(quiz_payload, dict) else quiz_payload
+                quiz_questions = normalize_quiz_questions(raw_q, segments, q_count, lang)
+                completed_steps += 1
+
+        if progress_cb:
+            progress_cb(97, "post_processing")
+
+        elapsed = round(time.perf_counter() - started, 2)
+        return AnalysisResult(
+            model=self.settings.llm_model,
+            device=self._device,
+            quantization=self._quantization,
+            language=lang,
+            processing_seconds=elapsed,
+            summary_ar=summary_ar,
+            summary_en=summary_en,
+            chapters=chapters,
+            concept_graph=concept_graph,
+            concepts_count=count_tree_nodes(concept_graph),
+            quiz_questions=quiz_questions,
+            extracted_segments=segments if req.raw_text else [],
+            coach_report=coach_report,
+        )
+
+
+@dataclass
+class _AnalysisJobState:
+    job_id: str
+    tasks: list[AnalysisTaskName]
+    status: str = "queued"
+    progress: int = 2
+    stage: str = "queued"
+    model: str | None = None
+    error: str | None = None
+    result: AnalysisResult | None = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_response(self) -> AnalysisJobStatusResponse:
+        return AnalysisJobStatusResponse(
+            job_id=self.job_id,
+            status=self.status,  # type: ignore[arg-type]
+            progress=self.progress,
+            stage=self.stage,
+            model=self.model,
+            tasks=self.tasks,
+            error=self.error,
+            result=self.result,
+        )
+
+
+class AnalysisJobManager:
+    """In-memory async job runner for LLM analysis (Chapters, Concept Graph, Quiz, Summary)."""
+
+    def __init__(self, engine: LlmAnalysisEngine, settings: Settings | None = None) -> None:
+        self.engine = engine
+        self.settings = settings or get_settings()
+        self._jobs: dict[str, _AnalysisJobState] = {}
+        self._lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ai-llm-worker")
+
+    def _evict_expired(self) -> None:
+        cutoff = time.time() - self.settings.ai_job_ttl_seconds
+        stale = [
+            jid
+            for jid, st in self._jobs.items()
+            if st.status in ("completed", "failed") and st.updated_at < cutoff
+        ]
+        for jid in stale:
+            self._jobs.pop(jid, None)
+
+    def _update(self, job_id: str, **kwargs) -> None:
+        with self._lock:
+            st = self._jobs.get(job_id)
+            if not st:
+                return
+            for key, val in kwargs.items():
+                setattr(st, key, val)
+            st.updated_at = time.time()
+
+    def submit_request(self, req: AnalysisJobCreateRequest) -> _AnalysisJobState:
+        self._evict_expired()
+        job_id = uuid.uuid4().hex
+        state = _AnalysisJobState(
+            job_id=job_id,
+            tasks=list(req.tasks),
+            status="queued",
+            progress=4,
+            stage="queued",
+            model=self.settings.llm_model,
+        )
+        with self._lock:
+            self._jobs[job_id] = state
+
+        self._executor.submit(self._run_request, job_id, req)
+        return state
+
+    def submit_document(
+        self,
+        temp_file_path: Path,
+        *,
+        title: str = "",
+        subject: str = "",
+        grade: str = "",
+        language: str | None = None,
+        tasks: list[AnalysisTaskName] | None = None,
+        quiz_count: int = 5,
+    ) -> _AnalysisJobState:
+        self._evict_expired()
+        job_id = uuid.uuid4().hex
+        resolved_tasks = list(tasks or ["chapters", "concept_graph", "quiz", "summary"])
+        state = _AnalysisJobState(
+            job_id=job_id,
+            tasks=resolved_tasks,
+            status="queued",
+            progress=4,
+            stage="extracting_document",
+            model=self.settings.llm_model,
+        )
+        with self._lock:
+            self._jobs[job_id] = state
+
+        self._executor.submit(
+            self._run_document,
+            job_id,
+            temp_file_path,
+            title,
+            subject,
+            grade,
+            language,
+            resolved_tasks,
+            quiz_count,
+        )
+        return state
+
+    def _run_request(self, job_id: str, req: AnalysisJobCreateRequest) -> None:
+        try:
+            self._update(job_id, status="processing", progress=8, stage="preparing_context")
+
+            def _on_progress(pct: int, stage: str) -> None:
+                self._update(job_id, status="processing", progress=pct, stage=stage)
+
+            result = self.engine.analyze(req, progress_cb=_on_progress)
+            self._update(
+                job_id,
+                status="completed",
+                progress=100,
+                stage="completed",
+                model=result.model,
+                result=result,
+            )
+        except Exception as exc:
+            logger.exception("Analysis job %s failed", job_id)
+            self._update(
+                job_id,
+                status="failed",
+                stage="failed",
+                error=str(exc) or "AI analysis failed.",
+            )
+
+    def _run_document(
+        self,
+        job_id: str,
+        temp_file_path: Path,
+        title: str,
+        subject: str,
+        grade: str,
+        language: str | None,
+        tasks: list[AnalysisTaskName],
+        quiz_count: int,
+    ) -> None:
+        try:
+            self._update(job_id, status="processing", progress=6, stage="extracting_document")
+            segments = extract_document_segments(temp_file_path)
+            if not segments:
+                raise ValueError("Could not extract readable text from the uploaded document.")
+
+            req = AnalysisJobCreateRequest(
+                title=title,
+                subject=subject,
+                grade=grade,
+                language=language,
+                duration_seconds=max((s.end_seconds for s in segments), default=0),
+                tasks=tasks,
+                quiz_count=quiz_count,
+                segments=segments,
+            )
+
+            def _on_progress(pct: int, stage: str) -> None:
+                self._update(job_id, status="processing", progress=pct, stage=stage)
+
+            result = self.engine.analyze(req, progress_cb=_on_progress)
+            result.extracted_segments = segments
+            self._update(
+                job_id,
+                status="completed",
+                progress=100,
+                stage="completed",
+                model=result.model,
+                result=result,
+            )
+        except Exception as exc:
+            logger.exception("Document analysis job %s failed", job_id)
+            self._update(
+                job_id,
+                status="failed",
+                stage="failed",
+                error=str(exc) or "Document analysis failed.",
+            )
+        finally:
+            try:
+                if temp_file_path.exists():
+                    temp_file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def get(self, job_id: str) -> AnalysisJobStatusResponse | None:
+        self._evict_expired()
+        with self._lock:
+            st = self._jobs.get(job_id)
+            return st.to_response() if st else None
+
+    def delete(self, job_id: str) -> bool:
+        with self._lock:
+            return self._jobs.pop(job_id, None) is not None
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+_llm_engine: LlmAnalysisEngine | None = None
+_analysis_manager: AnalysisJobManager | None = None
+_singleton_lock = threading.RLock()
+
+
+def get_llm_engine() -> LlmAnalysisEngine:
+    global _llm_engine
+    if _llm_engine is None:
+        with _singleton_lock:
+            if _llm_engine is None:
+                _llm_engine = LlmAnalysisEngine(get_settings())
+    return _llm_engine
+
+
+def get_analysis_job_manager() -> AnalysisJobManager:
+    global _analysis_manager
+    if _analysis_manager is None:
+        engine = get_llm_engine()
+        with _singleton_lock:
+            if _analysis_manager is None:
+                _analysis_manager = AnalysisJobManager(engine, get_settings())
+    return _analysis_manager

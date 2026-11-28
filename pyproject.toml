@@ -1,0 +1,37 @@
+[project]
+name = "motafawweq-ai"
+version = "2.0.0"
+description = "Motafawweq AI Microservice — Hybrid Dual-Engine STT (QwenCleo-ASR + Whisper large-v3), Local Bilingual LLM (Qwen2.5-3B-Instruct 4-bit), Deep NotebookLM Mind Maps, Student AI Coach & Multi-Modal Document/Image OCR"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic-settings>=2.6.0",
+    "httpx>=0.27.0",
+    "yt-dlp>=2025.1.1",
+    "faster-whisper>=1.1.0",
+    "qwen-asr>=0.0.6",
+    "transformers>=4.50.0",
+    "accelerate>=1.0.0",
+    "bitsandbytes>=0.45.0",
+    "silero-vad>=5.1.2",
+    "pypdf>=5.0.0",
+    "python-docx>=1.1.0",
+    "python-pptx>=1.0.0",
+    "easyocr>=1.7.2",
+    "pillow>=10.4.0",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
+]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
