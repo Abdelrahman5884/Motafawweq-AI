@@ -711,3 +711,170 @@ def test_normalize_concept_graph_never_uses_camera_filename_as_root_title() -> N
     assert "photo_" not in llm_echoed.labelAr
     assert "التحليل الكيميائي" in llm_echoed.labelAr
     assert len(llm_echoed.children) == 2
+
+
+def test_explanation_language_modes_ar_mix_en() -> None:
+    from app.services.llm_service import (
+        normalize_lecture_explanation,
+        resolve_explanation_mode,
+    )
+
+    assert resolve_explanation_mode("ar", None) == "ar"
+    assert resolve_explanation_mode("en", None) == "en"
+    assert resolve_explanation_mode("mix", None) == "mix"
+    assert resolve_explanation_mode("auto", None) == "mix"
+    assert resolve_explanation_mode("auto", "ar") == "ar"
+    assert resolve_explanation_mode("ar", "en") == "en"
+    assert resolve_explanation_mode(None, None) == "mix"
+
+    segs = [
+        AnalysisSegmentInput(
+            start_seconds=0,
+            end_seconds=35,
+            timestamp="00:00",
+            text="النهاردة هنشرح زمن Present Perfect اللي بيتكون من have أو has زائد Past Participle مثل He has studied.",
+        ),
+    ]
+
+    # 1. Pure Arabic mode ('ar') hides English termEn badges and sets languageMode='ar'
+    ar_exp = normalize_lecture_explanation(
+        {
+            "overviewAr": "يشرح الدرس زمن المضارع التام وكيفية تكوينه في اللغة الإنجليزية.",
+            "sections": [
+                {
+                    "titleAr": "تكوين زمن المضارع التام",
+                    "timestamp": "00:00",
+                    "explanationAr": "يتكون الزمن من الفعل المساعد متبوعاً بالتصريف الثالث للفعل.",
+                    "keyPointsAr": ["يُستخدم للتعبير عن حدث بدأ في الماضي وله أثر في الحاضر"],
+                    "exampleOrAnalogyAr": "مثال: لقد درس الطالب دروسه جيداً.",
+                }
+            ],
+            "keyTerms": [
+                {"termAr": "المضارع التام", "termEn": "Present Perfect", "meaningAr": "زمن يربط الماضي بالحاضر"}
+            ],
+            "examTipsAr": ["انتبه للفرق بين الماضي البسيط والمضارع التام"],
+            "takeawaySummaryAr": "المضارع التام يربط بين حدث ماضٍ وأثره الحالي.",
+        },
+        segs,
+        "قواعد الإنجليزية",
+        40,
+        "ar",
+        language_mode="ar",
+    )
+    assert ar_exp.languageMode == "ar"
+    assert len(ar_exp.sections) == 1
+    assert ar_exp.keyTerms[0].termAr == "المضارع التام"
+    assert ar_exp.keyTerms[0].termEn is None
+
+    # 2. Mixed mode ('mix') preserves verbatim English subject matter inside Arabic explanation + termEn
+    mix_exp = normalize_lecture_explanation(
+        {
+            "overviewAr": "شرح مبسّط لقاعدة Present Perfect وكيفية استخدام have/has مع Past Participle.",
+            "sections": [
+                {
+                    "titleAr": "قاعدة تكوين Present Perfect",
+                    "timestamp": "00:00",
+                    "explanationAr": "نستخدم have أو has ثم التصريف الثالث (Past Participle) كما في الجملة He has studied.",
+                    "keyPointsAr": ["القاعدة: Subject + have/has + P.P."],
+                    "exampleOrAnalogyAr": "He has studied since morning.",
+                }
+            ],
+            "keyTerms": [
+                {"termAr": "المضارع التام", "termEn": "Present Perfect", "meaningAr": "زمن يتكون من have/has + P.P."}
+            ],
+        },
+        segs,
+        "English Grammar",
+        40,
+        "ar",
+        language_mode="mix",
+    )
+    assert mix_exp.languageMode == "mix"
+    assert "Present Perfect" in mix_exp.sections[0].titleAr
+    assert "He has studied" in mix_exp.sections[0].explanationAr
+    assert mix_exp.keyTerms[0].termEn == "Present Perfect"
+
+    # 3. Pure English mode ('en') parses English-only LLM JSON and mirrors clean English fields
+    en_exp = normalize_lecture_explanation(
+        {
+            "overviewEn": "A clear guide to forming and using the Present Perfect tense.",
+            "sections": [
+                {
+                    "titleEn": "Present Perfect Structure",
+                    "timestamp": "00:00",
+                    "explanationEn": "Form the Present Perfect using have or has followed by the past participle.",
+                    "keyPointsEn": ["Use has with singular subjects and have with plural subjects."],
+                    "exampleOrAnalogyEn": "Example: He has studied all evening.",
+                }
+            ],
+            "keyTerms": [
+                {"termEn": "Present Perfect", "meaningEn": "A tense linking a past action to the present."}
+            ],
+            "examTipsEn": ["Always use the third form (past participle) after have/has."],
+            "takeawaySummaryEn": "Combine have/has with the past participle to connect past actions to now.",
+        },
+        segs,
+        "English Grammar",
+        40,
+        "en",
+        language_mode="en",
+    )
+    assert en_exp.languageMode == "en"
+    assert len(en_exp.sections) == 1
+    assert en_exp.overviewEn.startswith("A clear guide")
+    assert en_exp.overviewAr == en_exp.overviewEn
+    assert en_exp.keyTerms[0].termEn == "Present Perfect"
+    assert en_exp.keyTerms[0].meaningEn == "A tense linking a past action to the present."
+
+
+def test_cross_script_concept_graph_and_english_only_quiz_normalize() -> None:
+    ar_segs = [
+        AnalysisSegmentInput(
+            start_seconds=0,
+            end_seconds=30,
+            timestamp="00:00",
+            text="البناء الضوئي يتم في البلاستيدة الخضراء وينقسم إلى تفاعلات ضوئية ودورة كالفن.",
+        )
+    ]
+    # Pure English mind map translated from an Arabic lecture must NOT be rejected by same-script overlap guard
+    en_tree = normalize_concept_graph(
+        {
+            "label": "Photosynthesis",
+            "summary": "Process of converting light energy into chemical energy inside chloroplasts.",
+            "timestamp": "00:00",
+            "children": [
+                {"label": "Light-Dependent Reactions", "summary": "Capture solar energy to make ATP.", "timestamp": "00:00", "children": []},
+                {"label": "Calvin Cycle", "summary": "Fixes carbon dioxide into glucose.", "timestamp": "00:00", "children": []},
+            ],
+        },
+        ar_segs,
+        30,
+        "البناء الضوئي",
+        "en",
+        explanation_mode="en",
+        source_lang="ar",
+    )
+    assert en_tree.label == "Photosynthesis"
+    assert en_tree.labelAr == "Photosynthesis"
+    assert len(en_tree.children) == 2
+
+    # English-only quiz JSON in 'en' mode parses cleanly even when optionsAr is omitted
+    en_questions = normalize_quiz_questions(
+        [
+            {
+                "questionEn": "Where does photosynthesis take place?",
+                "optionsEn": ["Chloroplast", "Ribosome", "Nucleus", "Golgi apparatus"],
+                "correctIndex": 0,
+                "explanationEn": "Photosynthesis occurs inside chloroplasts.",
+                "timestamp": "00:00",
+            }
+        ],
+        ar_segs,
+        quiz_count=3,
+        lang="en",
+        explanation_mode="en",
+    )
+    assert len(en_questions) == 1
+    assert en_questions[0].questionEn == "Where does photosynthesis take place?"
+    assert en_questions[0].questionAr == en_questions[0].questionEn
+    assert en_questions[0].optionsAr[0] == "Chloroplast"

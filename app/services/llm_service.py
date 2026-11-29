@@ -39,6 +39,7 @@ from app.schemas.analysis import (
     AnalysisTaskName,
     ChapterItem,
     ConceptGraphNode,
+    ExplanationLanguageMode,
     ExplanationSectionItem,
     KeyTermItem,
     LectureExplanation,
@@ -262,13 +263,27 @@ def parse_timestamp_seconds(value: object, fallback: int = 0) -> int:
 
 def detect_primary_language(text: str, hint: str | None = None) -> str:
     clean_hint = (hint or "").strip().lower()
-    if clean_hint and clean_hint not in ("auto", "detect", "any"):
+    if clean_hint and clean_hint not in ("auto", "detect", "any", "mix", "mixed", "bilingual", "source", "original"):
         return clean_hint[:8]
     ar_count = len(ARABIC_CHAR_RE.findall(text))
     lat_count = len(LATIN_CHAR_RE.findall(text))
     if ar_count >= 12 or (ar_count > 0 and ar_count >= lat_count * 0.25):
         return "ar"
     return "en"
+
+
+def resolve_explanation_mode(
+    req_language: str | None = None,
+    req_explanation_language: str | None = None,
+) -> ExplanationLanguageMode:
+    """Resolve strict explanation output mode: 'ar' (Pure Arabic), 'mix' (Authentic Source Mix), or 'en' (Pure English)."""
+    raw = (req_explanation_language or req_language or "").strip().lower()
+    if raw in ("ar", "arabic", "ar_only", "pure_ar"):
+        return "ar"
+    if raw in ("en", "english", "en_only", "pure_en"):
+        return "en"
+    # Default and explicit mixed/bilingual/auto/other-language sources preserve the authentic source language mix
+    return "mix"
 
 
 def clean_str(val: object, max_len: int = 240, default: str = "") -> str:
@@ -729,6 +744,8 @@ def normalize_concept_graph(
     duration_seconds: int,
     lesson_title: str,
     lang: str,
+    explanation_mode: ExplanationLanguageMode | None = None,
+    source_lang: str | None = None,
 ) -> ConceptGraphNode:
     """Sanitize and bound hierarchical NotebookLM tree; build grounded fallback if needed."""
     max_dur = max(
@@ -766,6 +783,8 @@ def normalize_concept_graph(
         summary_ar = clean_str(
             node_obj.get("summaryAr")
             or node_obj.get("summary_ar")
+            or node_obj.get("summaryEn")
+            or node_obj.get("summary_en")
             or node_obj.get("summary")
             or node_obj.get("description"),
             max_len=240,
@@ -780,6 +799,11 @@ def normalize_concept_graph(
         if not label_ar:
             label_ar = label_en
         if not label_en:
+            label_en = label_ar
+
+        if explanation_mode == "en":
+            label_ar = label_en
+        elif explanation_mode == "ar":
             label_en = label_ar
 
         raw_ts = node_obj.get("startSeconds")
@@ -802,9 +826,10 @@ def normalize_concept_graph(
                     if built is not None:
                         children.append(built)
 
+        display_label = label_en if (explanation_mode == "en" or (explanation_mode is None and lang != "ar")) else label_ar
         return ConceptGraphNode(
             id="root-1" if depth == 1 else f"node-{node_idx}",
-            label=label_ar if lang == "ar" else label_en,
+            label=display_label,
             labelAr=label_ar,
             labelEn=label_en,
             summaryAr=summary_ar,
@@ -827,11 +852,22 @@ def normalize_concept_graph(
                 built_root.labelAr = derived
                 built_root.labelEn = derived
 
-            # Anti-hallucination guard: verify generated concepts actually match the transcript
+            # Anti-hallucination guard: verify generated concepts actually match the transcript.
+            # When translating across scripts (e.g., Arabic source -> Pure English or English source -> Pure Arabic),
+            # exact lexical token overlap is naturally near 0, so validate structural completeness instead.
+            effective_source = source_lang or detect_primary_language(" ".join(s.text for s in segments), None)
+            is_cross_script_translation = (
+                (explanation_mode == "en" and effective_source == "ar")
+                or (explanation_mode == "ar" and effective_source == "en")
+            )
             transcript_tokens = extract_content_tokens(" ".join(s.text for s in segments))
             tree_text = collect_tree_text(built_root)
             grounding = compute_grounding_score(tree_text, transcript_tokens)
-            if grounding >= 0.14 or len(transcript_tokens) < 4:
+            if (
+                grounding >= 0.14
+                or len(transcript_tokens) < 4
+                or (is_cross_script_translation and (len(built_root.children) >= 1 or len(tree_text) >= 20))
+            ):
                 return collapse_redundant_wrappers(expand_enumerated_summaries(built_root, lang))
             logger.warning(
                 "Detected off-topic concept graph (grounding=%.2f); falling back to transcript-grounded tree.",
@@ -849,6 +885,7 @@ def normalize_quiz_questions(
     segments: list[AnalysisSegmentInput],
     quiz_count: int,
     lang: str,
+    explanation_mode: ExplanationLanguageMode | None = None,
 ) -> list[QuizQuestionItem]:
     """Validate MCQs (exactly 4 options, valid answer index 0..3, scientific explanation)."""
     parsed_list = raw_items if isinstance(raw_items, list) else []
@@ -872,14 +909,17 @@ def normalize_quiz_questions(
         if not q_en:
             q_en = q_ar
 
-        opts_ar_raw = item.get("optionsAr") or item.get("options_ar") or item.get("options") or []
-        opts_en_raw = item.get("optionsEn") or item.get("options_en") or opts_ar_raw
+        opts_ar_cand = item.get("optionsAr") or item.get("options_ar") or item.get("options")
+        opts_en_cand = item.get("optionsEn") or item.get("options_en") or item.get("options")
+        opts_ar_raw = opts_ar_cand if isinstance(opts_ar_cand, list) and len(opts_ar_cand) >= 4 else opts_en_cand
+        opts_en_raw = opts_en_cand if isinstance(opts_en_cand, list) and len(opts_en_cand) >= 4 else opts_ar_raw
         if not isinstance(opts_ar_raw, list) or len(opts_ar_raw) < 4:
             continue
 
+        default_opt_prefix = "Option" if (explanation_mode == "en" or lang == "en") else "الاختيار"
         opts_ar = [
-            OPTION_PREFIX_RE.sub("", clean_str(o, max_len=180, default=f"الاختيار {i + 1}")).strip()
-            or f"الاختيار {i + 1}"
+            OPTION_PREFIX_RE.sub("", clean_str(o, max_len=180, default=f"{default_opt_prefix} {i + 1}")).strip()
+            or f"{default_opt_prefix} {i + 1}"
             for i, o in enumerate(opts_ar_raw[:4])
         ]
         if isinstance(opts_en_raw, list) and len(opts_en_raw) >= 4:
@@ -901,15 +941,24 @@ def normalize_quiz_questions(
         correct_idx = max(0, min(3, correct_idx))
 
         exp_ar = clean_str(
-            item.get("explanationAr") or item.get("explanation_ar") or item.get("explanation"),
+            item.get("explanationAr") or item.get("explanation_ar") or item.get("explanation") or item.get("explanationEn") or item.get("explanation_en"),
             max_len=400,
-            default=f"الإجابة الصحيحة هي: {opts_ar[correct_idx]}." if lang == "ar" else f"Correct answer: {opts_en[correct_idx]}.",
+            default=f"الإجابة الصحيحة هي: {opts_ar[correct_idx]}." if lang == "ar" and explanation_mode != "en" else f"Correct answer: {opts_en[correct_idx]}.",
         )
         exp_en = clean_str(
             item.get("explanationEn") or item.get("explanation_en") or item.get("explanation") or exp_ar,
             max_len=400,
             default=f"Correct answer: {opts_en[correct_idx]}.",
         )
+
+        if explanation_mode == "en":
+            q_ar = q_en
+            opts_ar = list(opts_en)
+            exp_ar = exp_en
+        elif explanation_mode == "ar":
+            q_en = q_ar
+            opts_en = list(opts_ar)
+            exp_en = exp_ar
 
         raw_ts = item.get("startSeconds") if item.get("startSeconds") is not None else item.get("timestamp")
         start_secs = parse_timestamp_seconds(raw_ts, fallback=0) if raw_ts is not None else None
@@ -1170,19 +1219,31 @@ def normalize_lecture_explanation(
     lesson_title: str,
     duration_seconds: int,
     lang: str,
+    language_mode: ExplanationLanguageMode = "mix",
 ) -> LectureExplanation:
     """Validate and normalize structured AI Tutor lecture explanation with grounded fallback."""
     data = raw_payload if isinstance(raw_payload, dict) else {}
     max_secs = max(duration_seconds, max((s.end_seconds for s in segments), default=0))
+    is_en_mode = language_mode == "en"
+    is_ar_mode = language_mode == "ar"
 
-    overview_ar = clean_str(
+    raw_overview_ar = clean_str(
         data.get("overviewAr") or data.get("overview_ar") or data.get("overview") or data.get("introduction"),
         max_len=900,
     )
-    overview_en = clean_str(
-        data.get("overviewEn") or data.get("overview_en") or data.get("overview") or overview_ar,
+    raw_overview_en = clean_str(
+        data.get("overviewEn") or data.get("overview_en") or data.get("overview") or data.get("introduction"),
         max_len=900,
     )
+    if is_en_mode:
+        overview_en = raw_overview_en or raw_overview_ar
+        overview_ar = overview_en
+    elif is_ar_mode:
+        overview_ar = raw_overview_ar or raw_overview_en
+        overview_en = overview_ar
+    else:
+        overview_ar = raw_overview_ar or raw_overview_en
+        overview_en = raw_overview_en or overview_ar
 
     sections: list[ExplanationSectionItem] = []
     raw_sections = data.get("sections") or data.get("topics") or []
@@ -1190,26 +1251,34 @@ def normalize_lecture_explanation(
         for idx, item in enumerate(raw_sections[:10]):
             if not isinstance(item, dict):
                 continue
-            title_ar = clean_str(item.get("titleAr") or item.get("title_ar") or item.get("title"), max_len=160)
-            title_en = clean_str(item.get("titleEn") or item.get("title_en") or item.get("title") or title_ar, max_len=160)
-            exp_ar = clean_str(
+            raw_title_ar = clean_str(item.get("titleAr") or item.get("title_ar") or item.get("title"), max_len=160)
+            raw_title_en = clean_str(item.get("titleEn") or item.get("title_en") or item.get("title"), max_len=160)
+            raw_exp_ar = clean_str(
                 item.get("explanationAr") or item.get("explanation_ar") or item.get("explanation"),
                 max_len=1600,
             )
-            exp_en = clean_str(
-                item.get("explanationEn") or item.get("explanation_en") or item.get("explanation") or exp_ar,
+            raw_exp_en = clean_str(
+                item.get("explanationEn") or item.get("explanation_en") or item.get("explanation"),
                 max_len=1600,
             )
-            if not title_ar and not exp_ar:
+            if not raw_title_ar and not raw_title_en and not raw_exp_ar and not raw_exp_en:
                 continue
-            if not title_ar:
-                title_ar = f"المحور {idx + 1}" if lang == "ar" else f"Section {idx + 1}"
-            if not title_en:
+
+            if is_en_mode:
+                title_en = raw_title_en or raw_title_ar or f"Section {idx + 1}"
+                exp_en = raw_exp_en or raw_exp_ar or title_en
+                title_ar = title_en
+                exp_ar = exp_en
+            elif is_ar_mode:
+                title_ar = raw_title_ar or raw_title_en or f"المحور {idx + 1}"
+                exp_ar = raw_exp_ar or raw_exp_en or title_ar
                 title_en = title_ar
-            if not exp_ar:
-                exp_ar = title_ar
-            if not exp_en:
                 exp_en = exp_ar
+            else:
+                title_ar = raw_title_ar or raw_title_en or (f"المحور {idx + 1}" if lang == "ar" else f"Section {idx + 1}")
+                title_en = raw_title_en or title_ar
+                exp_ar = raw_exp_ar or raw_exp_en or title_ar
+                exp_en = raw_exp_en or exp_ar
 
             raw_ts = item.get("startSeconds") if item.get("startSeconds") is not None else item.get("timestamp")
             start_secs = parse_timestamp_seconds(raw_ts, fallback=segments[min(idx, len(segments) - 1)].start_seconds if segments else 0)
@@ -1217,18 +1286,36 @@ def normalize_lecture_explanation(
                 start_secs = snap_to_segment_timestamp(start_secs, segments, max_secs)
 
             kp_ar_raw = item.get("keyPointsAr") or item.get("key_points_ar") or item.get("keyPoints") or []
-            kp_en_raw = item.get("keyPointsEn") or item.get("key_points_en") or kp_ar_raw
-            kp_ar = [clean_str(x, max_len=240) for x in kp_ar_raw[:6] if clean_str(x)] if isinstance(kp_ar_raw, list) else []
-            kp_en = [clean_str(x, max_len=240) for x in kp_en_raw[:6] if clean_str(x)] if isinstance(kp_en_raw, list) else []
+            kp_en_raw = item.get("keyPointsEn") or item.get("key_points_en") or item.get("keyPoints") or []
+            parsed_kp_ar = [clean_str(x, max_len=240) for x in kp_ar_raw[:6] if clean_str(x)] if isinstance(kp_ar_raw, list) else []
+            parsed_kp_en = [clean_str(x, max_len=240) for x in kp_en_raw[:6] if clean_str(x)] if isinstance(kp_en_raw, list) else []
+            if is_en_mode:
+                kp_en = parsed_kp_en or parsed_kp_ar
+                kp_ar = list(kp_en)
+            elif is_ar_mode:
+                kp_ar = parsed_kp_ar or parsed_kp_en
+                kp_en = list(kp_ar)
+            else:
+                kp_ar = parsed_kp_ar or parsed_kp_en
+                kp_en = parsed_kp_en or list(kp_ar)
 
-            ex_ar = clean_str(
+            raw_ex_ar = clean_str(
                 item.get("exampleOrAnalogyAr") or item.get("example_ar") or item.get("example"),
                 max_len=600,
             ) or None
-            ex_en = clean_str(
-                item.get("exampleOrAnalogyEn") or item.get("example_en") or item.get("example") or ex_ar,
+            raw_ex_en = clean_str(
+                item.get("exampleOrAnalogyEn") or item.get("example_en") or item.get("example"),
                 max_len=600,
             ) or None
+            if is_en_mode:
+                ex_en = raw_ex_en or raw_ex_ar
+                ex_ar = ex_en
+            elif is_ar_mode:
+                ex_ar = raw_ex_ar or raw_ex_en
+                ex_en = ex_ar
+            else:
+                ex_ar = raw_ex_ar or raw_ex_en
+                ex_en = raw_ex_en or ex_ar
 
             sections.append(
                 ExplanationSectionItem(
@@ -1256,7 +1343,7 @@ def normalize_lecture_explanation(
                 continue
             first_seg = chunk_segs[0]
             heading = clean_str(re.split(r"[،,.!?؟\n]", combined)[0], max_len=95) or (
-                f"الجزء {len(sections) + 1}" if lang == "ar" else f"Part {len(sections) + 1}"
+                f"Part {len(sections) + 1}" if is_en_mode or lang != "ar" else f"الجزء {len(sections) + 1}"
             )
             sections.append(
                 ExplanationSectionItem(
@@ -1281,16 +1368,34 @@ def normalize_lecture_explanation(
         for item in raw_terms[:12]:
             if not isinstance(item, dict):
                 continue
-            term_ar = clean_str(item.get("termAr") or item.get("term_ar") or item.get("term"), max_len=120)
-            term_en = clean_str(item.get("termEn") or item.get("term_en"), max_len=120) or None
-            meaning_ar = clean_str(
+            raw_term_ar = clean_str(item.get("termAr") or item.get("term_ar") or item.get("term"), max_len=120)
+            raw_term_en = clean_str(item.get("termEn") or item.get("term_en") or item.get("term"), max_len=120) or None
+            raw_meaning_ar = clean_str(
                 item.get("meaningAr") or item.get("meaning_ar") or item.get("meaning") or item.get("definition"),
                 max_len=400,
             )
-            meaning_en = clean_str(
-                item.get("meaningEn") or item.get("meaning_en") or meaning_ar,
+            raw_meaning_en = clean_str(
+                item.get("meaningEn") or item.get("meaning_en") or item.get("meaning") or item.get("definition"),
                 max_len=400,
             ) or None
+
+            if is_en_mode:
+                term_en = raw_term_en or raw_term_ar
+                term_ar = term_en
+                meaning_en = raw_meaning_en or raw_meaning_ar
+                meaning_ar = meaning_en
+            elif is_ar_mode:
+                term_ar = raw_term_ar or (raw_term_en or "")
+                # Pure Arabic mode intentionally omits English term badges
+                term_en = None
+                meaning_ar = raw_meaning_ar or (raw_meaning_en or "")
+                meaning_en = meaning_ar
+            else:
+                term_ar = raw_term_ar or (raw_term_en or "")
+                term_en = raw_term_en if (raw_term_en and raw_term_en.lower() != term_ar.lower()) else None
+                meaning_ar = raw_meaning_ar or (raw_meaning_en or "")
+                meaning_en = raw_meaning_en or meaning_ar
+
             if not term_ar or not meaning_ar:
                 continue
             key_norm = term_ar.lower()
@@ -1307,30 +1412,55 @@ def normalize_lecture_explanation(
             )
 
     raw_tips_ar = data.get("examTipsAr") or data.get("exam_tips_ar") or data.get("examTips") or []
-    raw_tips_en = data.get("examTipsEn") or data.get("exam_tips_en") or raw_tips_ar
-    exam_tips_ar = [clean_str(x, max_len=280) for x in raw_tips_ar[:6] if clean_str(x)] if isinstance(raw_tips_ar, list) else []
-    exam_tips_en = [clean_str(x, max_len=280) for x in raw_tips_en[:6] if clean_str(x)] if isinstance(raw_tips_en, list) else []
+    raw_tips_en = data.get("examTipsEn") or data.get("exam_tips_en") or data.get("examTips") or []
+    parsed_tips_ar = [clean_str(x, max_len=280) for x in raw_tips_ar[:6] if clean_str(x)] if isinstance(raw_tips_ar, list) else []
+    parsed_tips_en = [clean_str(x, max_len=280) for x in raw_tips_en[:6] if clean_str(x)] if isinstance(raw_tips_en, list) else []
+    if is_en_mode:
+        exam_tips_en = parsed_tips_en or parsed_tips_ar
+        exam_tips_ar = list(exam_tips_en)
+    elif is_ar_mode:
+        exam_tips_ar = parsed_tips_ar or parsed_tips_en
+        exam_tips_en = list(exam_tips_ar)
+    else:
+        exam_tips_ar = parsed_tips_ar or parsed_tips_en
+        exam_tips_en = parsed_tips_en or list(exam_tips_ar)
 
-    takeaway_ar = clean_str(
+    raw_takeaway_ar = clean_str(
         data.get("takeawaySummaryAr") or data.get("takeaway_summary_ar") or data.get("takeaway"),
         max_len=650,
     )
-    takeaway_en = clean_str(
-        data.get("takeawaySummaryEn") or data.get("takeaway_summary_en") or takeaway_ar,
+    raw_takeaway_en = clean_str(
+        data.get("takeawaySummaryEn") or data.get("takeaway_summary_en") or data.get("takeaway"),
         max_len=650,
     )
+    if is_en_mode:
+        takeaway_en = raw_takeaway_en or raw_takeaway_ar
+        takeaway_ar = takeaway_en
+    elif is_ar_mode:
+        takeaway_ar = raw_takeaway_ar or raw_takeaway_en
+        takeaway_en = takeaway_ar
+    else:
+        takeaway_ar = raw_takeaway_ar or raw_takeaway_en
+        takeaway_en = raw_takeaway_en or takeaway_ar
 
-    if not overview_ar:
+    if not overview_ar and not overview_en:
         fallback_topic = (
             clean_str(lesson_title, max_len=100)
             if lesson_title and not is_generic_filename_title(lesson_title)
-            else derive_topic_title_from_segments(segments, lang)
-        ) or "هذه الحصة"
-        overview_ar = (
-            f"شرح مبسّط ومنظّم لمحتوى «{fallback_topic}» يوضح الأفكار الأساسية والتفاصيل العملية خطوة بخطوة."
-            if lang == "ar"
-            else f"Structured study explanation of {fallback_topic}."
-        )
+            else derive_topic_title_from_segments(segments, "en" if is_en_mode else lang)
+        ) or ("this lecture" if is_en_mode else "هذه الحصة")
+        if is_en_mode:
+            overview_en = f"Structured study explanation of {fallback_topic}."
+            overview_ar = overview_en
+        else:
+            overview_ar = (
+                f"شرح مبسّط ومنظّم لمحتوى «{fallback_topic}» يوضح الأفكار الأساسية والتفاصيل العملية خطوة بخطوة."
+                if is_ar_mode or lang == "ar"
+                else f"Structured study explanation of {fallback_topic}."
+            )
+            overview_en = overview_ar
+    if not overview_ar:
+        overview_ar = overview_en
     if not overview_en:
         overview_en = overview_ar
     if not takeaway_ar:
@@ -1339,6 +1469,7 @@ def normalize_lecture_explanation(
         takeaway_en = overview_en
 
     return LectureExplanation(
+        languageMode=language_mode,
         overviewAr=overview_ar,
         overviewEn=overview_en,
         sections=sections,
@@ -1563,13 +1694,24 @@ class LlmAnalysisEngine:
         decoded = THINK_BLOCK_RE.sub("", decoded).strip()
         return extract_json_payload(decoded)
 
-    def _build_context_header(self, req: AnalysisJobCreateRequest, lang: str) -> str:
+    def _build_context_header(
+        self,
+        req: AnalysisJobCreateRequest,
+        source_lang: str,
+        mode: ExplanationLanguageMode,
+    ) -> str:
         # Deliberately omit Subject/Grade metadata so off-subject or casual recordings
         # NEVER hallucinate unrelated textbook content (e.g., Biology microbes).
         parts = []
         if req.duration_seconds > 0:
             parts.append(f"Duration: {format_seconds(req.duration_seconds)} ({req.duration_seconds}s)")
-        parts.append(f"Spoken Language: {'Arabic (keep English terms verbatim)' if lang == 'ar' else lang}")
+        mode_desc = {
+            "ar": "100% Pure Arabic ONLY (translate all foreign sentences/terms into Arabic)",
+            "mix": "Authentic Source Mix (KEEP exact language mix as in source; NEVER translate English subject-matter/examples being taught)",
+            "en": "100% Pure English ONLY (translate all Arabic explanations into fluent English)",
+        }[mode]
+        parts.append(f"Source Spoken Language: {source_lang}")
+        parts.append(f"Requested Output Mode: {mode_desc}")
         return " | ".join(parts)
 
     def analyze(
@@ -1586,8 +1728,10 @@ class LlmAnalysisEngine:
 
         transcript_text = build_condensed_transcript(segments, max_chars=self.settings.llm_max_input_chars) if segments else ""
         mistakes_text = build_mistakes_context(mistakes) if mistakes else ""
-        lang = detect_primary_language(transcript_text or mistakes_text, req.language)
-        context_header = self._build_context_header(req, lang)
+        source_lang = detect_primary_language(transcript_text or mistakes_text, None)
+        mode = resolve_explanation_mode(req.language, req.explanation_language)
+        lang = "en" if mode == "en" else ("ar" if mode == "ar" else source_lang)
+        context_header = self._build_context_header(req, source_lang, mode)
         tasks = list(dict.fromkeys(req.tasks))
 
         chapters: list[ChapterItem] = []
@@ -1599,13 +1743,37 @@ class LlmAnalysisEngine:
         summary_en: str | None = None
         coach_report: StudentCoachReport | None = None
 
-        if lang == "ar":
+        if mode == "ar":
             system_prompt = (
                 "أنت محرك تحليل ذكي فائق الدقة (Motafawweq AI). "
                 "مهمتك استخراج البيانات من النص المفرّغ الفعلي فقط بنسبة تطابق 100%.\n"
                 "قواعد صارمة لا يجوز مخالفتها:\n"
                 "1. التزم حصرياً بما قيل فعلياً في النص المفرّغ. ممنوع تماماً اختراع أي معلومة أو موضوع أو مادة دراسية غير مذكورة صراحة في النص.\n"
-                "2. انقل الأسماء العلمية والأماكن والأرقام والمصطلحات الإنجليزية بدقة كما وردت في النص بدون تحريف.\n"
+                "2. وضع اللغة المطلوب هو (عربي بالكامل 100%): اكتب كل المخرجات باللغة العربية الفصحى السلسة فقط، وترجم أي جمل أو مصطلحات إنجليزية أو أجنبية إلى العربية الواضحة بدون ترك نص إنجليزي غير مترجم.\n"
+                "3. استخدم فقط التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
+                "4. أخرج JSON صالح فقط بدون أي نص أو شرح خارجه."
+            )
+        elif mode == "en":
+            system_prompt = (
+                "You are Motafawweq AI, a strictly faithful transcript analysis engine. "
+                "Your sole source of truth is the actual spoken transcript provided by the user.\n"
+                "STRICT RULES:\n"
+                "1. Extract ONLY topics, facts, actions, and details EXPLICITLY present in the transcript. "
+                "NEVER invent school subjects, textbook facts, or anything not present in the source.\n"
+                "2. REQUIRED OUTPUT LANGUAGE MODE = 100% PURE ENGLISH ONLY: Write EVERY output field in clear, fluent academic English. "
+                "Translate ALL Arabic explanations, headings, examples, definitions, and questions into natural English. Do NOT output Arabic script.\n"
+                "3. Use ONLY real [MM:SS] timestamps present in the transcript.\n"
+                "4. Output STRICTLY VALID JSON only, with no prose or markdown outside JSON."
+            )
+        elif source_lang == "ar":
+            system_prompt = (
+                "أنت محرك تحليل ذكي فائق الدقة (Motafawweq AI). "
+                "مهمتك استخراج البيانات من النص المفرّغ الفعلي فقط بنسبة تطابق 100%.\n"
+                "قواعد صارمة لا يجوز مخالفتها:\n"
+                "1. التزم حصرياً بما قيل فعلياً في النص المفرّغ. ممنوع تماماً اختراع أي معلومة أو موضوع أو مادة دراسية غير مذكورة صراحة في النص.\n"
+                "2. وضع اللغة المطلوب هو (ميكس — مطابق للمصدر بالضبط): حافظ على نفس خليط اللغات الموجود في المصدر حرفياً! "
+                "إذا كان المعلم يشرح درس لغة إنجليزية (قواعد، كلمات، جمل، أمثلة، نصوص) أو مصطلحات علمية/برمجية بالإنجليزية وسط كلامه العربي، "
+                "ممنوع تماماً ترجمة الأجزاء الإنجليزية إلى العربية لأنها هي مادة الشرح نفسها — اترك الإنجليزية كما هي حرفياً واكتب الشرح المحيط بها بالعربية كما في المصدر.\n"
                 "3. استخدم فقط التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
                 "4. أخرج JSON صالح فقط بدون أي نص أو شرح خارجه."
             )
@@ -1616,7 +1784,8 @@ class LlmAnalysisEngine:
                 "STRICT RULES:\n"
                 "1. Extract ONLY topics, facts, actions, and details EXPLICITLY SPOKEN in the transcript. "
                 "NEVER invent school subjects, textbook facts, or anything not said by the speaker.\n"
-                "2. Copy names, numbers, and technical terms verbatim from the transcript.\n"
+                "2. REQUIRED OUTPUT LANGUAGE MODE = AUTHENTIC SOURCE MIX: Preserve the EXACT language(s) used in the source verbatim! "
+                "Keep English passages, grammar rules, vocabulary, examples, code, and terms untranslated in English, and preserve any Arabic commentary naturally as in the source.\n"
                 "3. Use ONLY real [MM:SS] timestamps present in the transcript.\n"
                 "4. Output STRICTLY VALID JSON only, with no prose or markdown outside JSON."
             )
@@ -1626,8 +1795,10 @@ class LlmAnalysisEngine:
 
         ai_cache = get_ai_cache() if self.settings is get_settings() else None
         cache_key = hash_text_key(
+            "v3-langmode",
+            mode,
+            source_lang,
             sorted(tasks),
-            lang,
             int(req.quiz_count or self.settings.llm_default_quiz_count),
             transcript_text,
             mistakes_text,
@@ -1752,36 +1923,41 @@ class LlmAnalysisEngine:
                     p for p in (clean_str(req.title, 120), clean_str(req.subject, 80), clean_str(req.grade, 80)) if p
                 )
 
+                # Always proofread in the ACTUAL spoken source language — NEVER translate the underlying transcript!
+                polish_system_prompt = (
+                    "You are an exact bilingual ASR proofreader. Fix ONLY spelling, phonetic typos, punctuation, and casing "
+                    "while preserving the EXACT spoken language(s) and code-switching verbatim. NEVER translate. Output STRICTLY VALID JSON."
+                )
                 for b_start in range(0, len(to_polish), batch_size):
                     batch = to_polish[b_start : b_start + batch_size]
                     numbered_lines = "\n".join(
                         f'[{i}] ({s.timestamp or format_seconds(s.start_seconds)}): {s.text}'
                         for i, s in enumerate(batch, start=1)
                     )
-                    if lang == "ar":
+                    if source_lang == "ar":
                         polish_prompt = (
                             (f"سياق الحصة (للمساعدة في تصحيح المصطلحات فقط): {topic_hint}\n\n" if topic_hint else "")
                             + f'فقرات التفريغ الصوتي الخام (ASR):\n"""\n{numbered_lines}\n"""\n\n'
-                            "مهمتك: تصحيح أخطاء التفريغ الصوتي الإملائية والصوتية فقط بدقة عالية جداً لتحويل النص إلى تفريغ عربي سليم وواضح.\n"
+                            "مهمتك: تصحيح أخطاء التفريغ الصوتي الإملائية والصوتية فقط بدقة عالية جداً مع الحفاظ على نفس اللغات المنطوقة بالضبط (بدون ترجمة).\n"
                             "أرجع JSON object صالح فقط بهذا الهيكل:\n"
                             '{"segments": [{"index": 1, "text": "<النص المصحّح للفقرة 1>"}]}\n\n'
                             "قواعد صارمة:\n"
                             "1. صحّح الكلمات العربية المسموعة خطأ صوتياً (مثل: سامو عليكم -> السلام عليكم، البلاستيده -> البلاستيدة، الهمزات والتاء المربوطة، الكلمات المقطوعة أو الملتصقة).\n"
                             "2. أضف علامات الترقيم المناسبة (، . ؟ :) لجعل القراءة مريحة.\n"
-                            "3. اكتب المصطلحات العلمية والإنجليزية بدقة باللاتينية (مثل: ATP, DNA, NADPH, Python, Machine Learning, React) كما نُطقت.\n"
+                            "3. اكتب الكلمات والجمل والمصطلحات الإنجليزية بدقة باللاتينية كما نُطقت بدون ترجمتها.\n"
                             "4. ممنوع حذف معلومات أو إضافة جمل جديدة غير موجودة في الكلام الأصلي، وحافظ على نفس عدد الفقرات وترقيمها بالضبط."
                         )
                     else:
                         polish_prompt = (
                             (f"Lecture context (terminology hint only): {topic_hint}\n\n" if topic_hint else "")
                             + f'Raw ASR transcript segments:\n"""\n{numbered_lines}\n"""\n\n'
-                            "Fix ONLY ASR phonetic typos, spelling, casing of technical terms, and punctuation without adding or removing meaning.\n"
+                            "Fix ONLY ASR phonetic typos, spelling, casing of technical terms, and punctuation without translating or altering meaning.\n"
                             'Return STRICTLY VALID JSON: {"segments": [{"index": 1, "text": "<corrected text>"}]}\n'
                             "Keep the exact same number of segments and index numbering."
                         )
 
                     batch_tokens = min(self.settings.llm_max_new_tokens, max(900, sum(len(s.text) for s in batch) * 2))
-                    polish_payload = _invoke_json(system_prompt, polish_prompt, max_new_tokens=batch_tokens)
+                    polish_payload = _invoke_json(polish_system_prompt, polish_prompt, max_new_tokens=batch_tokens)
                     polished_acc.extend(normalize_polished_batch(polish_payload, batch))
 
                 polished_segments = [*polished_acc, *remainder]
@@ -1795,63 +1971,158 @@ class LlmAnalysisEngine:
             if segments and "explanation" in tasks:
                 _step_progress("generating_explanation")
                 exp_max_tokens = self.settings.gemini_max_output_tokens if use_cloud_router else min(self.settings.llm_max_new_tokens, 3200)
-                if lang == "ar":
+                if mode == "ar":
                     tutor_system = (
                         "أنت معلم خصوصي عربي خبير ومتمكن في منصة متفوق (Motafawweq AI — بمستوى Google NotebookLM). "
-                        "مهمتك أن **تشرح المحاضرة أو الحصة للطالب شرحاً تعليمياً وافياً وعميقاً ومبسّطاً ومنظماً** بناءً على محتوى النص المفرّغ الفعلي فقط — "
-                        "وليس مجرد نسخ الكلام أو اختصاره في سطرين!\n"
-                        "قواعد صارمة:\n"
+                        "مهمتك أن **تشرح المحاضرة أو الحصة للطالب شرحاً تعليمياً وافياً وعميقاً ومبسّطاً ومنظماً باللغة العربية الخالصة 100%** "
+                        "بناءً على محتوى النص المفرّغ الفعلي فقط — وليس مجرد نسخ الكلام أو اختصاره في سطرين!\n"
+                        "قواعد صارمة جداً لوضع (عربي بالكامل):\n"
                         "1. التزم 100% بالموضوعات والمفاهيم الواردة فعلياً في النص ولا تخترع مواد دراسية غير مذكورة.\n"
-                        "2. اكتب بلغة عربية فصحى سهلة وسلسة ومحببة للطالب، واشرح كل مصطلح إنجليزي بمعناه العربي المبسط مع كتابة المصطلح الإنجليزي بدقة.\n"
+                        "2. اكتب كل شيء باللغة العربية الفصحى الواضحة والسلسة 100% فقط — ترجم كل الجمل والعناوين والأمثلة والمصطلحات الإنجليزية أو الأجنبية إلى معانيها العربية الواضحة ولا تترك كلمات أو جمل إنجليزية أو أقواس إنجليزية في الشرح.\n"
                         "3. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
                         "4. أخرج JSON object واحد صالح فقط بدون أي نص خارجه."
                     )
                     explain_prompt = (
                         f"معلومات الحصة: {context_header}\n\n"
                         f'النص الكامل المفرّغ للحصة (مصدرك الأساسي):\n"""\n{transcript_text}\n"""\n\n'
-                        "اشرح هذه الحصة للطالب بأسلوب معلم خبير (مثل Google NotebookLM) بحيث يفهمها فهماً عميقاً دون الحاجة لإعادة سماعها كاملة.\n"
+                        "اشرح هذه الحصة للطالب بالكامل **باللغة العربية الخالصة فقط (بدون أي إنجليزية)** بأسلوب معلم خبير بحيث يفهمها فهماً عميقاً دون الحاجة لإعادة سماعها كاملة.\n"
                         "أرجع JSON object صالح فقط بهذا الهيكل:\n"
                         "{\n"
-                        '  "overviewAr": "<تمهيد شيّق وواضح في 2-3 جمل يشرح للطالب فكرة الحصة الأساسية وأهميتها>",\n'
-                        '  "overviewEn": "<Engaging 2-sentence English overview of the lecture>",\n'
+                        '  "overviewAr": "<تمهيد عربي خالص وشيّق في 2-3 جمل يشرح للطالب فكرة الحصة الأساسية وأهميتها>",\n'
                         '  "sections": [\n'
                         "    {\n"
-                        '      "titleAr": "<عنوان المحور الأول بوضوح>",\n'
-                        '      "titleEn": "<Section 1 title>",\n'
+                        '      "titleAr": "<عنوان المحور بالعربية الخالصة>",\n'
                         '      "timestamp": "00:00",\n'
-                        '      "explanationAr": "<شرح تفصيلي ووافٍ لهذا المحور بأسلوب تعليمي سلس يشرح كيف ولماذا يعمل المفهوم خطوة بخطوة (3 إلى 6 جمل غنية بالشرح)>",\n'
-                        '      "explanationEn": "<Clear structured English explanation of this section>",\n'
-                        '      "keyPointsAr": ["<نقطة أساسية 1 للفهم>", "<نقطة أساسية 2>"],\n'
-                        '      "keyPointsEn": ["<Key point 1>", "<Key point 2>"],\n'
-                        '      "exampleOrAnalogyAr": "<مثال توضيحي أو تشبيه مقرب للفهم أو قانون/معادلة من الحصة>",\n'
-                        '      "exampleOrAnalogyEn": "<Clarifying example, analogy, or formula>"\n'
+                        '      "explanationAr": "<شرح تفصيلي ووافٍ بالعربية الخالصة لهذا المحور يشرح كيف ولماذا يعمل المفهوم خطوة بخطوة (3 إلى 6 جمل غنية بالشرح)>",\n'
+                        '      "keyPointsAr": ["<نقطة أساسية 1 بالعربية>", "<نقطة أساسية 2 بالعربية>"],\n'
+                        '      "exampleOrAnalogyAr": "<مثال توضيحي أو تشبيه مقرب للفهم بالعربية الخالصة>"\n'
                         "    }\n"
                         "  ],\n"
                         '  "keyTerms": [\n'
-                        '    {"termAr": "<المصطلح أو القانون>", "termEn": "<English term if any>", "meaningAr": "<معناه ببساطة ووضوح>", "meaningEn": "<Simple definition>"}\n'
+                        '    {"termAr": "<المصطلح أو القانون مترجماً للعربية بالكامل>", "meaningAr": "<معناه بالعربية ببساطة ووضوح>"}\n'
                         "  ],\n"
-                        '  "examTipsAr": ["<نقطة هامة جداً متوقعة في الامتحان أو فخ يقع فيه الطلاب>", "<نصيحة مراجعة 2>"],\n'
-                        '  "examTipsEn": ["<Important exam tip 1>"],\n'
-                        '  "takeawaySummaryAr": "<خلاصة سريعة مركزة لمراجعة الحصة كلها قبل الامتحان في 2-3 جمل>",\n'
-                        '  "takeawaySummaryEn": "<Concise quick revision wrap-up>"\n'
+                        '  "examTipsAr": ["<نقطة هامة متوقعة في الامتحان بالعربية>", "<نصيحة مراجعة 2 بالعربية>"],\n'
+                        '  "takeawaySummaryAr": "<خلاصة سريعة مركزة بالعربية الخالصة لمراجعة الحصة كلها قبل الامتحان في 2-3 جمل>"\n'
                         "}\n"
-                        "قواعد: قسّم الحصة إلى 2 حتى 8 محاور شرح متسلسلة زمنياً حسب محتوى النص، واشرح كل محور بعمق ووضوح بدون اختصار مخلّ."
+                        "قواعد إلزامية: قسّم الحصة إلى 2 حتى 8 محاور شرح متسلسلة زمنياً، وترجم كل محتوى أجنبي لعربية فصحى سلسة بدون ترك أي جملة أو مصطلح إنجليزي غير مترجم."
                     )
-                else:
+                elif mode == "en":
                     tutor_system = (
-                        "You are an expert private tutor on Motafawweq AI (Google NotebookLM quality). Your job is to TEACH and EXPLAIN "
-                        "the entire lecture clearly and thoroughly to a student based strictly on the provided transcript — "
-                        "not merely copy or compress it. Return STRICTLY VALID JSON only."
+                        "You are an expert private tutor on Motafawweq AI (Google NotebookLM quality). "
+                        "Your job is to TEACH and EXPLAIN the entire lecture clearly, deeply, and systematically in **100% PURE ACADEMIC ENGLISH ONLY** "
+                        "based strictly on the provided transcript — not merely copy or compress it.\n"
+                        "STRICT RULES FOR PURE ENGLISH MODE:\n"
+                        "1. Stay 100% faithful to the actual topics, facts, and concepts in the transcript. NEVER invent unrelated subjects.\n"
+                        "2. Write EVERY SINGLE FIELD in 100% pure, fluent, natural English. Translate ALL Arabic explanations, concepts, examples, definitions, "
+                        "and exam tips into crisp English. DO NOT output any Arabic characters anywhere in the JSON.\n"
+                        "3. Use ONLY real [MM:SS] timestamps present in the transcript.\n"
+                        "4. Return STRICTLY VALID JSON only with no prose or markdown outside JSON."
                     )
                     explain_prompt = (
                         f"Lecture info: {context_header}\n\n"
-                        f'Full lecture transcript:\n"""\n{transcript_text}\n"""\n\n'
-                        "Explain this lecture thoroughly like a dedicated tutor so a student deeply understands every idea.\n"
-                        "Return STRICTLY VALID JSON with keys: overviewAr, overviewEn, sections (list of 2..8 objects with "
-                        "titleAr, titleEn, timestamp [MM:SS], explanationAr, explanationEn, keyPointsAr, keyPointsEn, "
-                        "exampleOrAnalogyAr, exampleOrAnalogyEn), keyTerms (list of termAr, termEn, meaningAr, meaningEn), "
-                        "examTipsAr, examTipsEn, takeawaySummaryAr, takeawaySummaryEn."
+                        f'Full lecture transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
+                        "Teach and explain this entire lecture thoroughly in **100% PURE ENGLISH ONLY** (no Arabic script anywhere) "
+                        "so a student deeply understands every concept step by step.\n"
+                        "Return STRICTLY VALID JSON with this exact schema:\n"
+                        "{\n"
+                        '  "overviewEn": "<Engaging 2-3 sentence pure-English overview of the lecture core idea and importance>",\n'
+                        '  "sections": [\n'
+                        "    {\n"
+                        '      "titleEn": "<Clear pure-English section title>",\n'
+                        '      "timestamp": "00:00",\n'
+                        '      "explanationEn": "<Rich, thorough step-by-step explanation in pure English (3 to 6 detailed sentences explaining how and why)>",\n'
+                        '      "keyPointsEn": ["<Key takeaway 1 in pure English>", "<Key takeaway 2 in pure English>"],\n'
+                        '      "exampleOrAnalogyEn": "<Clarifying real-world example, analogy, rule, or formula in pure English>"\n'
+                        "    }\n"
+                        "  ],\n"
+                        '  "keyTerms": [\n'
+                        '    {"termEn": "<Key term, concept, or law in English>", "meaningEn": "<Clear, concise definition in pure English>"}\n'
+                        "  ],\n"
+                        '  "examTipsEn": ["<High-yield exam tip or common pitfall in pure English>"],\n'
+                        '  "takeawaySummaryEn": "<Concise 2-3 sentence revision wrap-up in pure English>"\n'
+                        "}\n"
+                        "Rules: Divide into 2 to 8 chronological sections based strictly on the transcript. Every word must be in clear English."
                     )
+                else:
+                    # mode == "mix": Preserve the EXACT language mix of the source!
+                    if source_lang == "ar":
+                        tutor_system = (
+                            "أنت معلم خصوصي خبير في منصة متفوق (Motafawweq AI — بمستوى Google NotebookLM). "
+                            "مهمتك أن **تشرح المحاضرة أو الحصة للطالب شرحاً تعليمياً وافياً وعميقاً ومنظماً مع الحفاظ الحرفي 100% على خليط اللغات الموجود في المصدر**!\n"
+                            "قواعد ذهبية صارمة لوضع (ميكس — كما في المصدر بالضبط):\n"
+                            "1. التزم 100% بالموضوعات والمفاهيم الواردة فعلياً في النص ولا تخترع مواد دراسية غير مذكورة.\n"
+                            "2. **ممنوع تماماً ترجمة الأجزاء الإنجليزية أو الأجنبية التي هي جزء من مادة الشرح!** "
+                            "مثال مهم: إذا كان المعلم يشرح درس لغة إنجليزية (قواعد مثل Present Perfect أو Conditionals، كلمات، تعبيرات، جمل أمثلة، قطع قراءة، محادثات) أو برمجة أو مصطلحات علمية بالإنجليزية وسط شرحه العربي، "
+                            "**اترك كل الجمل والكلمات والقواعد والأمثلة والمصطلحات الإنجليزية كما هي حرفياً بالإنجليزية بدون ترجمتها للعربية لأنها هي موضوع الشرح نفسه!** "
+                            "واكتب الشرح والتوضيح المحيط بها بالعربية السلسة تماماً كما يشرح المعلم في المصدر.\n"
+                            "3. إذا احتوى النص على لغة فرنسية أو ألمانية أو أي لغة أخرى يتم تدريسها، اتركها هي أيضاً كما هي في المصدر بدون ترجمتها عنوة.\n"
+                            "4. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص.\n"
+                            "5. أخرج JSON object واحد صالح فقط بدون أي نص خارجه."
+                        )
+                        explain_prompt = (
+                            f"معلومات الحصة: {context_header}\n\n"
+                            f'النص الكامل المفرّغ للحصة (مصدرك الأساسي):\n"""\n{transcript_text}\n"""\n\n'
+                            "اشرح هذه الحصة للطالب بأسلوب معلم خبير **مع الحفاظ التام على نفس خليط اللغات كما في المصدر بالضبط** "
+                            "(لا تترجم الجمل أو القواعد أو الكلمات أو الأمثلة الإنجليزية التي يشرحها المعلم — أبقِها إنجليزية كما هي واشرحها بالعربية كما في المصدر!).\n"
+                            "أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                            "{\n"
+                            '  "overviewAr": "<تمهيد شيّق في 2-3 جمل بنفس أسلوب ولغة المصدر (مع إبقاء المصطلحات/العناوين الإنجليزية كما هي)>",\n'
+                            '  "sections": [\n'
+                            "    {\n"
+                            '      "titleAr": "<عنوان المحور بنفس خليط لغات المصدر>",\n'
+                            '      "timestamp": "00:00",\n'
+                            '      "explanationAr": "<شرح تفصيلي ووافٍ بنفس خليط اللغات في المصدر: الشرح بالعربية مع إبقاء كل الكلمات والجمل والقواعد والأمثلة والمصطلحات الإنجليزية حرفياً بالإنجليزية بدون ترجمة>",\n'
+                            '      "keyPointsAr": ["<نقطة أساسية 1 مع إبقاء الأجزاء الإنجليزية كما هي>", "<نقطة أساسية 2>"],\n'
+                            '      "exampleOrAnalogyAr": "<المثال أو الجملة الإنجليزية أو القاعدة أو المعادلة كما وردت في المصدر حرفياً مع توضيحها>"\n'
+                            "    }\n"
+                            "  ],\n"
+                            '  "keyTerms": [\n'
+                            '    {"termAr": "<المصطلح أو القاعدة أو الكلمة كما وردت في المصدر>", "termEn": "<الصيغة الإنجليزية إن وُجدت وكانت مختلفة عن termAr>", "meaningAr": "<شرح المعنى أو الاستخدام ببساطة مع الحفاظ على الأمثلة الإنجليزية كما هي>"}\n'
+                            "  ],\n"
+                            '  "examTipsAr": ["<نقطة هامة جداً متوقعة في الامتحان مع إبقاء الصيغ/الأمثلة الإنجليزية كما هي>"],\n'
+                            '  "takeawaySummaryAr": "<خلاصة سريعة مركزة لمراجعة الحصة كلها في 2-3 جمل بنفس لغة المصدر>"\n'
+                            "}\n"
+                            "قواعد: قسّم الحصة إلى 2 حتى 8 محاور شرح متسلسلة زمنياً، وحافظ على خليط اللغات في المصدر بأمانة تامة بدون ترجمة المادة الإنجليزية."
+                        )
+                    else:
+                        tutor_system = (
+                            "You are an expert private tutor on Motafawweq AI (Google NotebookLM quality). "
+                            "Your job is to TEACH and EXPLAIN the entire lecture thoroughly while **STRICTLY PRESERVING THE EXACT LANGUAGE MIX OF THE SOURCE**.\n"
+                            "STRICT RULES:\n"
+                            "1. Stay 100% faithful to the transcript — never invent external subjects.\n"
+                            "2. Preserve the EXACT language(s) used by the speaker verbatim: keep English lessons, sentences, grammar rules, vocabulary, code, and examples in English (NEVER translate them away), and preserve any Arabic/other-language explanations naturally as spoken.\n"
+                            "3. Use ONLY real [MM:SS] timestamps from the transcript.\n"
+                            "4. Output STRICTLY VALID JSON only."
+                        )
+                        explain_prompt = (
+                            f"Lecture info: {context_header}\n\n"
+                            f'Full lecture transcript:\n"""\n{transcript_text}\n"""\n\n'
+                            "Explain this lecture thoroughly like a dedicated tutor, strictly preserving the exact language mix of the source.\n"
+                            "Return STRICTLY VALID JSON with this exact schema:\n"
+                            "{\n"
+                            '  "overviewAr": "<2-3 sentence overview in the exact language mix of the source>",\n'
+                            '  "overviewEn": "<2-3 sentence overview matching the source>",\n'
+                            '  "sections": [\n'
+                            "    {\n"
+                            '      "titleAr": "<Section title in source language mix>",\n'
+                            '      "titleEn": "<Section title in source language mix>",\n'
+                            '      "timestamp": "00:00",\n'
+                            '      "explanationAr": "<Detailed 3-6 sentence explanation strictly preserving the source language mix>",\n'
+                            '      "explanationEn": "<Detailed 3-6 sentence explanation strictly preserving the source language mix>",\n'
+                            '      "keyPointsAr": ["<Key point 1>", "<Key point 2>"],\n'
+                            '      "keyPointsEn": ["<Key point 1>", "<Key point 2>"],\n'
+                            '      "exampleOrAnalogyAr": "<Verbatim example, sentence, rule, or formula from the lecture>",\n'
+                            '      "exampleOrAnalogyEn": "<Verbatim example, sentence, rule, or formula from the lecture>"\n'
+                            "    }\n"
+                            "  ],\n"
+                            '  "keyTerms": [{"termAr": "<Term as in source>", "termEn": "<English term if distinct>", "meaningAr": "<Clear definition>", "meaningEn": "<Clear definition>"}],\n'
+                            '  "examTipsAr": ["<Important exam tip>"],\n'
+                            '  "examTipsEn": ["<Important exam tip>"],\n'
+                            '  "takeawaySummaryAr": "<Concise revision summary>",\n'
+                            '  "takeawaySummaryEn": "<Concise revision summary>"\n'
+                            "}\n"
+                            "Rules: 2 to 8 chronological sections strictly grounded in the transcript."
+                        )
 
                 exp_payload = _invoke_json(tutor_system, explain_prompt, max_new_tokens=exp_max_tokens, prefer_pro=True)
                 explanation = normalize_lecture_explanation(
@@ -1860,6 +2131,7 @@ class LlmAnalysisEngine:
                     req.title,
                     req.duration_seconds,
                     lang,
+                    language_mode=mode,
                 )
                 if not summary_ar and explanation.overviewAr:
                     summary_ar = clean_str(explanation.overviewAr, max_len=500)
@@ -1886,21 +2158,71 @@ class LlmAnalysisEngine:
                 _step_progress("generating_chapters")
                 target_chapters = min(8, max(1, min(len(segments), max(2, req.duration_seconds // 180 + 2))))
 
-                if lang == "ar":
+                if mode == "en":
+                    user_prompt = (
+                        f"Recording info: {context_header}\n\n"
+                        f'Actual spoken transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
+                        f"Return strictly valid JSON in **100% PURE ENGLISH ONLY** (translate any Arabic into English, no Arabic script):\n"
+                        f"{{\n"
+                        + (
+                            '  "summary_en": "<Concise 1-2 sentence pure-English summary of what was actually spoken>",\n'
+                            if want_summary
+                            else ""
+                        )
+                        + (
+                            '  "chapters": [\n'
+                            '    {"title_en": "<Pure English chapter title>", "timestamp": "00:00"}\n'
+                            "  ]\n"
+                            if want_chapters
+                            else ""
+                        )
+                        + "}\n"
+                        + (
+                            f"Rules: Extract 1 to {target_chapters} chronological chapters in pure English using real [MM:SS] timestamps."
+                            if want_chapters
+                            else ""
+                        )
+                    )
+                elif mode == "ar":
                     user_prompt = (
                         f"معلومات التسجيل: {context_header}\n\n"
                         f'النص الفعلي المفرّغ من التسجيل (مصدرك الوحيد):\n"""\n{transcript_text}\n"""\n\n'
-                        f"أرجع JSON object صالح فقط مطابق لما قيل فعلياً في النص بدون أي تأليف:\n"
+                        f"أرجع JSON object صالح فقط باللغة **العربية الخالصة 100% فقط** (ترجم أي محتوى إنجليزي للعربية بدون ترك نص إنجليزي):\n"
                         f"{{\n"
                         + (
-                            '  "summary_ar": "<ملخص دقيق في جملتين لما قيل فعلياً في النص>",\n'
+                            '  "summary_ar": "<ملخص دقيق بالعربية الخالصة في جملتين لما قيل فعلياً في النص>",\n'
+                            if want_summary
+                            else ""
+                        )
+                        + (
+                            '  "chapters": [\n'
+                            '    {"title_ar": "<عنوان دقيق بالعربية الخالصة لهذا الجزء>", "timestamp": "00:00"}\n'
+                            "  ]\n"
+                            if want_chapters
+                            else ""
+                        )
+                        + "}\n"
+                        + (
+                            f"قواعد: استخرج من 1 إلى {target_chapters} فصول بالعربية الخالصة وبتوقيتات [MM:SS] حقيقية من النص."
+                            if want_chapters
+                            else ""
+                        )
+                    )
+                elif source_lang == "ar":
+                    user_prompt = (
+                        f"معلومات التسجيل: {context_header}\n\n"
+                        f'النص الفعلي المفرّغ من التسجيل (مصدرك الوحيد):\n"""\n{transcript_text}\n"""\n\n'
+                        f"أرجع JSON object صالح فقط مطابق لما قيل فعلياً في النص مع الحفاظ الحرفي على نفس خليط اللغات (ممنوع ترجمة الكلمات/القواعد/المصطلحات الإنجليزية التي تُشرح في الدرس):\n"
+                        f"{{\n"
+                        + (
+                            '  "summary_ar": "<ملخص دقيق في جملتين بنفس خليط لغات المصدر>",\n'
                             '  "summary_en": "<Concise English summary of what was actually spoken>",\n'
                             if want_summary
                             else ""
                         )
                         + (
                             '  "chapters": [\n'
-                            '    {"title_ar": "<عنوان دقيق لهذا الجزء من الكلام>", "title_en": "<Short English title>", "timestamp": "00:00"}\n'
+                            '    {"title_ar": "<عنوان دقيق بنفس خليط لغات المصدر>", "title_en": "<Short English title>", "timestamp": "00:00"}\n'
                             "  ]\n"
                             if want_chapters
                             else ""
@@ -1916,17 +2238,17 @@ class LlmAnalysisEngine:
                     user_prompt = (
                         f"Recording info: {context_header}\n\n"
                         f'Actual spoken transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
-                        f"Return strictly valid JSON faithfully matching what was actually spoken:\n"
+                        f"Return strictly valid JSON faithfully matching what was actually spoken (preserve the exact source language mix verbatim):\n"
                         f"{{\n"
                         + (
-                            '  "summary_ar": "<ملخص دقيق بالعربية لما قيل فعلياً>",\n'
+                            '  "summary_ar": "<Concise summary matching the source language>",\n'
                             '  "summary_en": "<Concise 1-2 sentence summary of what was actually spoken>",\n'
                             if want_summary
                             else ""
                         )
                         + (
                             '  "chapters": [\n'
-                            '    {"title_ar": "<عنوان عربي مطابق>", "title_en": "<Exact chapter title from speech>", "timestamp": "00:00"}\n'
+                            '    {"title_ar": "<Chapter title matching source>", "title_en": "<Exact chapter title from speech>", "timestamp": "00:00"}\n'
                             "  ]\n"
                             if want_chapters
                             else ""
@@ -1942,8 +2264,17 @@ class LlmAnalysisEngine:
                 payload = _invoke_json(system_prompt, user_prompt, max_new_tokens=700)
                 if isinstance(payload, dict):
                     if want_summary:
-                        summary_ar = clean_str(payload.get("summary_ar"), max_len=500) or None
-                        summary_en = clean_str(payload.get("summary_en"), max_len=500) or None
+                        raw_s_ar = clean_str(payload.get("summary_ar"), max_len=500) or None
+                        raw_s_en = clean_str(payload.get("summary_en"), max_len=500) or None
+                        if mode == "en":
+                            summary_en = raw_s_en or raw_s_ar
+                            summary_ar = summary_en
+                        elif mode == "ar":
+                            summary_ar = raw_s_ar or raw_s_en
+                            summary_en = summary_ar
+                        else:
+                            summary_ar = raw_s_ar or raw_s_en
+                            summary_en = raw_s_en or summary_ar
                     if want_chapters:
                         chapters = normalize_chapters(
                             payload.get("chapters"),
@@ -1954,6 +2285,13 @@ class LlmAnalysisEngine:
                         )
                 elif want_chapters:
                     chapters = normalize_chapters(payload, segments, req.duration_seconds, req.title, lang)
+
+                if mode == "en":
+                    for ch in chapters:
+                        ch.title_ar = ch.title_en or ch.title_ar
+                elif mode == "ar":
+                    for ch in chapters:
+                        ch.title_en = ch.title_ar or ch.title_en
 
                 if want_summary and not summary_ar and segments:
                     summary_ar = clean_str(segments[0].text, max_len=240)
@@ -1968,32 +2306,41 @@ class LlmAnalysisEngine:
                 # Generous token budget so multi-level detailed trees NEVER get truncated or summarized
                 graph_max_tokens = min(self.settings.llm_max_new_tokens, max(1600, len(transcript_text) * 3))
 
-                if lang == "ar":
+                if mode == "en":
+                    graph_prompt = (
+                        f'Actual lecture/attachment transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
+                        "Convert ALL content above into a **rich, detailed, multi-level NotebookLM JSON mind map in 100% PURE ENGLISH ONLY** — DO NOT summarize or compress lists!\n"
+                        "Required nested JSON schema (3 to 5 levels deep):\n"
+                        '{"label": "<Main Lecture Topic in Pure English>", "summary": "<Definition/meaning of the main topic ONLY in Pure English>", "timestamp": "00:00", '
+                        '"children": [{"label": "<Category e.g. Types of X / Components / Stages>", "summary": "<What this category means ONLY — NEVER list the types here!>", "timestamp": "00:00", '
+                        '"children": [{"label": "<Exact Name of Type 1 / Step 1 / Example 1 in Pure English>", "summary": "<Meaning/explanation of Type 1 ONLY in Pure English>", "timestamp": "00:00", "children": []}]}]}\n\n'
+                        "STRICT RULES:\n"
+                        "1. **100% PURE ENGLISH ONLY**: Translate all Arabic topics, headings, categories, and definitions into crisp academic English. Do NOT output Arabic script.\n"
+                        "2. NEVER compress or abbreviate! Every single type, category, component, stage, step, cause, formula, rule, or example mentioned in the text MUST branch out as its own child node inside `children`.\n"
+                        "3. `summary` is STRICTLY for explaining the MEANING/DEFINITION of THAT node itself — NEVER stuff comma-separated lists of types or sub-items into `summary`!\n"
+                        "4. Branch sub-details, formulas, and examples into deeper levels (depth 3, 4, 5) whenever present in the text.\n"
+                        "5. Stay 100% faithful to the provided text. Use ONLY real [MM:SS] timestamps.\n"
+                        "6. Derive the root label from the actual academic topic in the content — NEVER use camera filenames (e.g. photo_..., IMG_...) or phone status-bar artifacts.\n"
+                        "7. Return ONLY one valid JSON object."
+                    )
+                elif mode == "ar":
                     graph_prompt = (
                         f'النص الفعلي المفرّغ من المحاضرة/المرفقات (مصدرك الوحيد والحصري):\n"""\n{transcript_text}\n"""\n\n'
-                        "حوّل كل محتوى النص أعلاه إلى **خريطة مفاهيم شجرية تفصيلية وشاملة جداً** (بأسلوب NotebookLM) بدون أي اختصار!\n"
+                        "حوّل كل محتوى النص أعلاه إلى **خريطة مفاهيم شجرية تفصيلية وشاملة جداً باللغة العربية الخالصة 100% فقط** (بأسلوب NotebookLM) بدون أي اختصار!\n"
                         "هيكل JSON المتداخل المطلوب (3 إلى 5 مستويات عمق حسب النص):\n"
                         "{\n"
-                        '  "label": "<العنوان الرئيسي الفعلي للمحاضرة>",\n'
-                        '  "summary": "<تعريف/معنى هذا العنوان الرئيسي فقط في جملة واضحة>",\n'
+                        '  "label": "<العنوان الرئيسي الفعلي للمحاضرة بالعربية الخالصة>",\n'
+                        '  "summary": "<تعريف/معنى هذا العنوان الرئيسي بالعربية فقط في جملة واضحة>",\n'
                         '  "timestamp": "00:00",\n'
                         '  "children": [\n'
                         "    {\n"
-                        '      "label": "<محور أو تصنيف رئيسي مثل: أنواع كذا / مكونات كذا / مراحل كذا>",\n'
-                        '      "summary": "<معنى أو وظيفة هذا المحور فقط — لا تكتب أسماء الأنواع هنا!>",\n'
+                        '      "label": "<محور أو تصنيف رئيسي بالعربية>",\n'
+                        '      "summary": "<معنى أو وظيفة هذا المحور فقط بالعربية — لا تكتب أسماء الأنواع هنا!>",\n'
                         '      "timestamp": "00:00",\n'
                         '      "children": [\n'
                         "        {\n"
-                        '          "label": "<اسم النوع الأول أو الخطوة الأولى أو المثال الأول بدقة>",\n'
-                        '          "summary": "<معنى/شرح هذا النوع أو العنصر المحدد فقط>",\n'
-                        '          "timestamp": "00:00",\n'
-                        '          "children": [\n'
-                        '            {"label": "<تفصيل فرعي أو خاصية أو مثال تابع له إن وُجد>", "summary": "<معنى هذا التفصيل>", "timestamp": "00:00", "children": []}\n'
-                        "          ]\n"
-                        "        },\n"
-                        "        {\n"
-                        '          "label": "<اسم النوع الثاني بدقة>",\n'
-                        '          "summary": "<معنى/شرح النوع الثاني فقط>",\n'
+                        '          "label": "<اسم النوع الأول أو الخطوة الأولى بالعربية>",\n'
+                        '          "summary": "<معنى/شرح هذا العنصر بالعربية فقط>",\n'
                         '          "timestamp": "00:00",\n'
                         '          "children": []\n'
                         "        }\n"
@@ -2002,18 +2349,53 @@ class LlmAnalysisEngine:
                         "  ]\n"
                         "}\n\n"
                         "قواعد صارمة لا يجوز مخالفتها أبداً:\n"
-                        "1. **ممنوع الاختصار نهائياً!** كل نوع، قسم، مكون، مرحلة، خطوة، سبب، خاصية، قانون، أو مثال مذكور في النص يجب أن يخرج كعقدة فرعية مستقلة (child node) باسمه الحقيقي داخل `children`.\n"
-                        "2. **ممنوع وضع قوائم أو أسماء الأنواع داخل `summary`!** حقل `summary` مخصص حصرياً لتفسير **معنى وتعريف العقدة نفسها فقط** (ماذا تعني وكيف تعمل)، أما العناصر أو الأنواع التابعة لها فتخرج كأطفال في `children`.\n"
-                        "3. إذا كان لأي نوع أو عنصر تفاصيل فرعية أو أمثلة أو معادلات في النص، أخرجها كأطفال تحته (مستوى 3 و 4 و 5).\n"
-                        "4. التزم 100% بما ورد في النص المفرّغ فقط (ممنوع تأليف معلومات أو مواد من خارج النص)، وانقل المصطلحات الإنجليزية والأرقام والرموز بدقة.\n"
-                        "5. استنتج العنوان الرئيسي الحقيقي من المحتوى التعليمي نفسه — ممنوع تماماً استخدام أسماء ملفات مثل `photo_...` أو `IMG_...` أو رموز شريط الهاتف (الساعة 1:52، نسبة البطارية 70%، أرقام الصفحات 17/2).\n"
-                        "6. استخدم التوقيتات الحقيقية [MM:SS] الموجودة في النص فقط.\n"
+                        "1. **عربي بالكامل 100% فقط**: اكتب كل العناوين والشروحات بالعربية الفصحى الواضحة وترجم كل المصطلحات والجمل الإنجليزية إلى العربية بدون ترك نص إنجليزي.\n"
+                        "2. **ممنوع الاختصار نهائياً!** كل نوع، قسم، مكون، مرحلة، خطوة، سبب، خاصية، قانون، أو مثال مذكور في النص يجب أن يخرج كعقدة فرعية مستقلة داخل `children`.\n"
+                        "3. **ممنوع وضع قوائم أو أسماء الأنواع داخل `summary`!** حقل `summary` مخصص حصرياً لتفسير معنى العقدة نفسها فقط.\n"
+                        "4. التزم 100% بما ورد في النص المفرّغ فقط واستخدم التوقيتات الحقيقية [MM:SS].\n"
+                        "5. استنتج العنوان الرئيسي الحقيقي من المحتوى التعليمي نفسه (ممنوع أسماء ملفات مثل photo_ أو رموز الهاتف).\n"
+                        "6. أرجع JSON object واحد صالح فقط بدون أي نص أو تعليق خارجه."
+                    )
+                elif source_lang == "ar":
+                    graph_prompt = (
+                        f'النص الفعلي المفرّغ من المحاضرة/المرفقات (مصدرك الوحيد والحصري):\n"""\n{transcript_text}\n"""\n\n'
+                        "حوّل كل محتوى النص أعلاه إلى **خريطة مفاهيم شجرية تفصيلية وشاملة جداً** (بأسلوب NotebookLM) مع الحفاظ الحرفي على نفس خليط اللغات الموجود في المصدر بدون أي اختصار!\n"
+                        "هيكل JSON المتداخل المطلوب (3 إلى 5 مستويات عمق حسب النص):\n"
+                        "{\n"
+                        '  "label": "<العنوان الرئيسي الفعلي للمحاضرة بنفس لغة المصدر>",\n'
+                        '  "summary": "<تعريف/معنى هذا العنوان الرئيسي فقط في جملة واضحة>",\n'
+                        '  "timestamp": "00:00",\n'
+                        '  "children": [\n'
+                        "    {\n"
+                        '      "label": "<محور أو تصنيف رئيسي مثل: أنواع كذا / مكونات كذا / القاعدة الإنجليزية كما هي>",\n'
+                        '      "summary": "<معنى أو وظيفة هذا المحور فقط — لا تكتب أسماء الأنواع هنا!>",\n'
+                        '      "timestamp": "00:00",\n'
+                        '      "children": [\n'
+                        "        {\n"
+                        '          "label": "<اسم النوع الأول أو القاعدة أو الكلمة الإنجليزية بدقة كما في المصدر>",\n'
+                        '          "summary": "<معنى/شرح هذا العنصر فقط مع إبقاء الأمثلة الإنجليزية كما هي>",\n'
+                        '          "timestamp": "00:00",\n'
+                        '          "children": [\n'
+                        '            {"label": "<تفصيل فرعي أو خاصية أو مثال تابع له إن وُجد>", "summary": "<معنى هذا التفصيل>", "timestamp": "00:00", "children": []}\n'
+                        "          ]\n"
+                        "        }\n"
+                        "      ]\n"
+                        "    }\n"
+                        "  ]\n"
+                        "}\n\n"
+                        "قواعد صارمة لا يجوز مخالفتها أبداً:\n"
+                        "1. **ميكس — كما في المصدر بالضبط**: حافظ على خليط اللغات كما ورد في المصدر حرفياً! إذا كان الدرس يشرح لغة إنجليزية أو مصطلحات/أمثلة/قواعد إنجليزية، ممنوع ترجمتها للعربية — اتركها إنجليزية كما هي واشرحها بالعربية مثل المعلم.\n"
+                        "2. **ممنوع الاختصار نهائياً!** كل نوع، قسم، مكون، مرحلة، خطوة، سبب، خاصية، قانون، أو مثال مذكور في النص يجب أن يخرج كعقدة فرعية مستقلة داخل `children`.\n"
+                        "3. **ممنوع وضع قوائم أو أسماء الأنواع داخل `summary`!** حقل `summary` مخصص حصرياً لتفسير معنى وتعريف العقدة نفسها فقط.\n"
+                        "4. إذا كان لأي نوع أو عنصر تفاصيل فرعية أو أمثلة أو معادلات في النص، أخرجها كأطفال تحته (مستوى 3 و 4 و 5).\n"
+                        "5. التزم 100% بما ورد في النص المفرّغ فقط واستخدم التوقيتات الحقيقية [MM:SS].\n"
+                        "6. استنتج العنوان الرئيسي الحقيقي من المحتوى التعليمي نفسه (ممنوع أسماء ملفات مثل photo_ أو رموز الهاتف).\n"
                         "7. أرجع JSON object واحد صالح فقط بدون أي نص أو تعليق خارجه."
                     )
                 else:
                     graph_prompt = (
                         f'Actual lecture/attachment transcript (your ONLY source):\n"""\n{transcript_text}\n"""\n\n'
-                        "Convert ALL content above into a **rich, detailed, multi-level NotebookLM JSON mind map** — DO NOT summarize or compress lists!\n"
+                        "Convert ALL content above into a **rich, detailed, multi-level NotebookLM JSON mind map** matching the EXACT language mix of the source — DO NOT summarize or compress lists!\n"
                         "Required nested JSON schema (3 to 5 levels deep):\n"
                         '{"label": "<Main Lecture Topic>", "summary": "<Definition/meaning of the main topic ONLY>", "timestamp": "00:00", '
                         '"children": [{"label": "<Category e.g. Types of X / Components / Stages>", "summary": "<What this category means ONLY — NEVER list the types here!>", "timestamp": "00:00", '
@@ -2022,8 +2404,8 @@ class LlmAnalysisEngine:
                         "1. NEVER compress or abbreviate! Every single type, category, component, stage, step, cause, formula, rule, or example mentioned in the text MUST branch out as its own child node inside `children`.\n"
                         "2. `summary` is STRICTLY for explaining the MEANING/DEFINITION of THAT node itself — NEVER stuff comma-separated lists of types or sub-items into `summary`!\n"
                         "3. Branch sub-details, formulas, and examples into deeper levels (depth 3, 4, 5) whenever present in the text.\n"
-                        "4. Stay 100% faithful to the provided text; preserve exact terms, numbers, and symbols verbatim. Use ONLY real [MM:SS] timestamps.\n"
-                        "5. Derive the root label from the actual academic topic in the content — NEVER use camera filenames (e.g. photo_..., IMG_...) or phone status-bar artifacts (clock, battery %, gallery counters).\n"
+                        "4. Stay 100% faithful to the provided text; preserve exact source languages, terms, numbers, and symbols verbatim. Use ONLY real [MM:SS] timestamps.\n"
+                        "5. Derive the root label from the actual academic topic in the content — NEVER use camera filenames (e.g. photo_..., IMG_...) or phone status-bar artifacts.\n"
                         "6. Return ONLY one valid JSON object."
                     )
 
@@ -2036,6 +2418,8 @@ class LlmAnalysisEngine:
                     req.duration_seconds,
                     req.title,
                     lang,
+                    explanation_mode=mode,
+                    source_lang=source_lang,
                 )
                 completed_steps += 1
 
@@ -2085,21 +2469,62 @@ class LlmAnalysisEngine:
                 _step_progress("generating_quiz")
                 q_count = max(2, min(12, int(req.quiz_count or self.settings.llm_default_quiz_count)))
                 if segments:
-                    if lang == "ar":
+                    if mode == "en":
+                        quiz_prompt = (
+                            f"Lesson metadata: {context_header}\n\n"
+                            f"Timestamped transcript:\n{transcript_text}\n\n"
+                            f"Return STRICTLY VALID JSON containing {q_count} exam-level multiple-choice questions strictly grounded in the lecture, "
+                            f"written in **100% PURE ENGLISH ONLY** (no Arabic script anywhere):\n"
+                            f'{{\n'
+                            f'  "questions": [\n'
+                            f'    {{\n'
+                            f'      "questionEn": "Clear pure-English question text",\n'
+                            f'      "optionsEn": ["Option A", "Option B", "Option C", "Option D"],\n'
+                            f'      "correctIndex": 0,\n'
+                            f'      "explanationEn": "Clear pure-English explanation of why the answer is correct",\n'
+                            f'      "timestamp": "00:00"\n'
+                            f"    }}\n"
+                            f"  ]\n"
+                            f"}}\n"
+                            f"Rules: Exactly {q_count} questions, 4 distinct pure-English options per question without letter prefixes, correctIndex integer in 0..3."
+                        )
+                    elif mode == "ar":
                         quiz_prompt = (
                             f"بيانات الحصة: {context_header}\n\n"
                             f"نص التفريغ المؤقت:\n{transcript_text}\n\n"
-                            f"المطلوب: أنشئ بالضبط {q_count} أسئلة اختيار من متعدد (MCQ) مختلفة ومغطية لكل أجزاء النص.\n"
+                            f"المطلوب: أنشئ بالضبط {q_count} أسئلة اختيار من متعدد (MCQ) مختلفة ومغطية لكل أجزاء النص، مكتوبة باللغة **العربية الخالصة 100% فقط** (ترجم أي كلمات أو مصطلحات إنجليزية للعربية بدون ترك نص إنجليزي).\n"
                             f"أرجع JSON object صالح فقط بهذا الهيكل:\n"
                             f'{{\n'
                             f'  "questions": [\n'
                             f'    {{\n'
-                            f'      "questionAr": "نص السؤال الأول بالعربية",\n'
+                            f'      "questionAr": "نص السؤال الأول بالعربية الخالصة",\n'
+                            f'      "optionsAr": ["اختيار 1", "اختيار 2", "اختيار 3", "اختيار 4"],\n'
+                            f'      "correctIndex": 0,\n'
+                            f'      "explanationAr": "تفسير علمي مختصر بالعربية الخالصة للإجابة الصحيحة من النص",\n'
+                            f'      "timestamp": "00:00"\n'
+                            f"    }}\n"
+                            f"  ]\n"
+                            f"}}\n"
+                            f"قواعد صارمة:\n"
+                            f"- يجب أن تحتوي مصفوفة questions على {q_count} عناصر بالضبط.\n"
+                            f"- كل سؤال له 4 اختيارات مختلفة تماماً بالعربية الخالصة بدون حروف ترقيم مثل (أ -) في البداية.\n"
+                            f"- correctIndex رقم صحيح من 0 إلى 3 ويطابق الاختيار الصحيح فعلياً."
+                        )
+                    elif source_lang == "ar":
+                        quiz_prompt = (
+                            f"بيانات الحصة: {context_header}\n\n"
+                            f"نص التفريغ المؤقت:\n{transcript_text}\n\n"
+                            f"المطلوب: أنشئ بالضبط {q_count} أسئلة اختيار من متعدد (MCQ) مختلفة ومغطية لكل أجزاء النص، **مع الحفاظ الحرفي على خليط اللغات الموجود في المصدر** (لا تترجم الجمل أو الكلمات أو القواعد الإنجليزية التي يشرحها المعلم — أبقِها إنجليزية كما هي في السؤال والاختيارات!).\n"
+                            f"أرجع JSON object صالح فقط بهذا الهيكل:\n"
+                            f'{{\n'
+                            f'  "questions": [\n'
+                            f'    {{\n'
+                            f'      "questionAr": "نص السؤال بنفس خليط لغات المصدر (مع إبقاء الجمل/المصطلحات الإنجليزية كما هي)",\n'
                             f'      "questionEn": "Question 1 in English",\n'
                             f'      "optionsAr": ["اختيار 1", "اختيار 2", "اختيار 3", "اختيار 4"],\n'
                             f'      "optionsEn": ["Choice 1", "Choice 2", "Choice 3", "Choice 4"],\n'
                             f'      "correctIndex": 0,\n'
-                            f'      "explanationAr": "تفسير علمي مختصر للإجابة الصحيحة من النص",\n'
+                            f'      "explanationAr": "تفسير علمي مختصر بنفس خليط لغات المصدر",\n'
                             f'      "explanationEn": "Brief rationale from the lecture",\n'
                             f'      "timestamp": "00:00"\n'
                             f"    }}\n"
@@ -2109,17 +2534,17 @@ class LlmAnalysisEngine:
                             f"- يجب أن تحتوي مصفوفة questions على {q_count} عناصر بالضبط (وليس سؤالاً واحداً).\n"
                             f"- كل سؤال له 4 اختيارات مختلفة تماماً بدون حروف ترقيم مثل (أ -) في البداية.\n"
                             f"- correctIndex رقم صحيح من 0 إلى 3 ويطابق الاختيار الصحيح فعلياً.\n"
-                            f"- انقل المصطلحات العلمية والأسماء بدقة كما وردت في النص."
+                            f"- أبقِ المصطلحات والجمل والقواعد الإنجليزية حرفياً بالإنجليزية كما وردت في المصدر."
                         )
                     else:
                         quiz_prompt = (
                             f"Lesson metadata: {context_header}\n\n"
                             f"Timestamped transcript:\n{transcript_text}\n\n"
-                            f"Return STRICTLY VALID JSON containing {q_count} exam-level multiple-choice questions strictly grounded in the lecture:\n"
+                            f"Return STRICTLY VALID JSON containing {q_count} exam-level multiple-choice questions strictly grounded in the lecture, preserving the exact source language mix:\n"
                             f'{{\n'
                             f'  "questions": [\n'
                             f'    {{\n'
-                            f'      "questionAr": "Arabic question text",\n'
+                            f'      "questionAr": "Question text matching source language",\n'
                             f'      "questionEn": "Clear English question text",\n'
                             f'      "optionsAr": ["Option A", "Option B", "Option C", "Option D"],\n'
                             f'      "optionsEn": ["Option A", "Option B", "Option C", "Option D"],\n'
@@ -2164,7 +2589,7 @@ class LlmAnalysisEngine:
 
                 quiz_payload = _invoke_json(system_prompt, quiz_prompt, max_new_tokens=1800)
                 raw_q = quiz_payload.get("questions") if isinstance(quiz_payload, dict) else quiz_payload
-                quiz_questions = normalize_quiz_questions(raw_q, segments, q_count, lang)
+                quiz_questions = normalize_quiz_questions(raw_q, segments, q_count, lang, explanation_mode=mode)
                 completed_steps += 1
 
         if progress_cb:
@@ -2176,6 +2601,7 @@ class LlmAnalysisEngine:
             device=active_device_label,
             quantization=active_quant_label,
             language=lang,
+            language_mode=mode,
             processing_seconds=elapsed,
             summary_ar=summary_ar,
             summary_en=summary_en,
@@ -2278,6 +2704,7 @@ class AnalysisJobManager:
         subject: str = "",
         grade: str = "",
         language: str | None = None,
+        explanation_language: str | None = None,
         tasks: list[AnalysisTaskName] | None = None,
         quiz_count: int = 5,
     ) -> _AnalysisJobState:
@@ -2303,6 +2730,7 @@ class AnalysisJobManager:
             subject,
             grade,
             language,
+            explanation_language,
             resolved_tasks,
             quiz_count,
         )
@@ -2341,6 +2769,7 @@ class AnalysisJobManager:
         subject: str,
         grade: str,
         language: str | None,
+        explanation_language: str | None,
         tasks: list[AnalysisTaskName],
         quiz_count: int,
     ) -> None:
@@ -2355,6 +2784,7 @@ class AnalysisJobManager:
                 subject=subject,
                 grade=grade,
                 language=language,
+                explanation_language=explanation_language,
                 duration_seconds=max((s.end_seconds for s in segments), default=0),
                 tasks=tasks,
                 quiz_count=quiz_count,

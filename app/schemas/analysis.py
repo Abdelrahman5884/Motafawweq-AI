@@ -16,6 +16,8 @@ AnalysisTaskName = Literal[
     "student_coach",
 ]
 
+ExplanationLanguageMode = Literal["ar", "mix", "en"]
+
 
 class AnalysisSegmentInput(BaseModel):
     start_seconds: int = Field(default=0, ge=0)
@@ -39,6 +41,7 @@ class AnalysisJobCreateRequest(BaseModel):
     subject: str = Field(default="", max_length=120)
     grade: str = Field(default="", max_length=120)
     language: str | None = Field(default=None, max_length=16)
+    explanation_language: str | None = Field(default=None, max_length=16)
     duration_seconds: int = Field(default=0, ge=0)
     tasks: list[AnalysisTaskName] = Field(
         default_factory=lambda: ["chapters", "concept_graph"],
@@ -128,6 +131,7 @@ class KeyTermItem(BaseModel):
 
 
 class LectureExplanation(BaseModel):
+    languageMode: ExplanationLanguageMode = "mix"
     overviewAr: str
     overviewEn: str
     sections: list[ExplanationSectionItem] = Field(default_factory=list)
@@ -143,6 +147,7 @@ class AnalysisResult(BaseModel):
     device: str
     quantization: str
     language: str
+    language_mode: ExplanationLanguageMode = "mix"
     processing_seconds: float
     summary_ar: str | None = None
     summary_en: str | None = None

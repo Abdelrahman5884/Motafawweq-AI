@@ -79,6 +79,7 @@ async def create_document_analysis_job(
     subject: Annotated[str, Form()] = "",
     grade: Annotated[str, Form()] = "",
     language: Annotated[str | None, Form()] = None,
+    explanation_language: Annotated[str | None, Form()] = None,
     tasks: Annotated[str, Form()] = "chapters,concept_graph,quiz,summary",
     quiz_count: Annotated[int, Form()] = 5,
     settings: Settings = Depends(get_settings),
@@ -139,6 +140,7 @@ async def create_document_analysis_job(
         subject=subject.strip()[:120],
         grade=grade.strip()[:120],
         language=language,
+        explanation_language=explanation_language,
         tasks=parsed_tasks,
         quiz_count=max(2, min(12, int(quiz_count))),
     )
