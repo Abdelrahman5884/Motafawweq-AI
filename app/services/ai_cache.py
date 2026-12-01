@@ -11,6 +11,7 @@ Thread-safe, bounded size with automatic TTL & LRU eviction, and zero external d
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import logging
@@ -84,7 +85,7 @@ class PersistentAiCache:
     def _init_db(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS ai_cache (
@@ -114,7 +115,7 @@ class PersistentAiCache:
         now = time.time()
         try:
             with self._lock:
-                with self._connect() as conn:
+                with closing(self._connect()) as conn, conn:
                     row = conn.execute(
                         "SELECT payload_json, estimated_tokens, created_at FROM ai_cache WHERE cache_key = ?",
                         (full_key,),
@@ -147,7 +148,7 @@ class PersistentAiCache:
             serialized = json.dumps(value, ensure_ascii=False)
             est = max(0, int(estimated_tokens))
             with self._lock:
-                with self._connect() as conn:
+                with closing(self._connect()) as conn, conn:
                     conn.execute(
                         """
                         INSERT INTO ai_cache (cache_key, namespace, payload_json, estimated_tokens, created_at, last_accessed_at, hit_count)
@@ -184,7 +185,7 @@ class PersistentAiCache:
         if self.enabled:
             try:
                 with self._lock:
-                    with self._connect() as conn:
+                    with closing(self._connect()) as conn, conn:
                         row = conn.execute("SELECT COUNT(*) FROM ai_cache").fetchone()
                         entries = int(row[0]) if row else 0
             except Exception:

@@ -222,10 +222,10 @@ class GeminiMultimodalClient:
             from google.genai import types
 
             # google-genai>=3.x defaults to v1 where system_instruction & structured outputs are rejected;
-            # pin v1beta explicitly so system_instruction, response_mime_type & multimodal Parts work reliably.
+            # pin v1beta explicitly with a bounded timeout so requests never hang worker threads.
             client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(api_version="v1beta"),
+                http_options=types.HttpOptions(api_version="v1beta", timeout=90_000),
             )
             self._clients_by_key[api_key] = client
             return client
@@ -274,8 +274,8 @@ class GeminiMultimodalClient:
         if self.settings.gemini_model:
             ordered.append(self.settings.gemini_model.strip())
         ordered.extend(self.settings.gemini_fallback_list)
-        # Built-in safety net of current stable Flash + Google-hosted Open-Source Gemma 4 31B
-        ordered.extend(["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemma-4-31b-it"])
+        # Built-in safety net of current stable Flash + Google-hosted Open-Source Gemma 3 27B
+        ordered.extend(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemma-3-27b-it"])
         if self._discovered_flash_model:
             ordered.append(self._discovered_flash_model)
         # Preserve order, remove duplicates & empties
@@ -315,8 +315,9 @@ class GeminiMultimodalClient:
             client = self._client if active_key is None else self._get_client_for_key(active_key)
             tried: set[str] = set()
             idx = 0
+            key_exhausted = False
 
-            while idx < len(candidates):
+            while idx < len(candidates) and not key_exhausted:
                 model_name = candidates[idx]
                 idx += 1
                 if model_name in tried:
@@ -325,8 +326,15 @@ class GeminiMultimodalClient:
 
                 # Disable hidden thinking scratchpad on Flash models so they respond 5x faster
                 # and never waste output token budget before closing structured JSON objects.
+                # Gemma models on Gemini API do not support system_instruction or response_mime_type.
                 per_model_kwargs = dict(base_config_kwargs)
-                if "flash" in model_name.lower() and hasattr(types, "ThinkingConfig"):
+                model_contents = list(contents)
+                if "gemma" in model_name.lower():
+                    per_model_kwargs.pop("system_instruction", None)
+                    per_model_kwargs.pop("response_mime_type", None)
+                    if system_instruction:
+                        model_contents = [f"{system_instruction}\n\nRespond with valid JSON only." if response_mime_type == "application/json" else system_instruction, *model_contents]
+                elif "flash" in model_name.lower() and hasattr(types, "ThinkingConfig"):
                     per_model_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
                 gen_config = types.GenerateContentConfig(**per_model_kwargs)
 
@@ -334,7 +342,7 @@ class GeminiMultimodalClient:
                     try:
                         resp = client.models.generate_content(
                             model=model_name,
-                            contents=contents,
+                            contents=model_contents,
                             config=gen_config,
                         )
                         text = (getattr(resp, "text", None) or "").strip()
@@ -354,11 +362,15 @@ class GeminiMultimodalClient:
                             break
                         if _is_transient_error(exc):
                             low_err = str(exc).lower()
+                            is_daily_limit = "per day" in low_err or "limit: 0" in low_err
                             if active_key is not None and ("429" in low_err or "resource_exhausted" in low_err):
-                                cooldown_s = 300.0 if ("per day" in low_err or "limit: 0" in low_err) else 60.0
+                                cooldown_s = 300.0 if is_daily_limit else 60.0
                                 with self._lock:
                                     self._key_cooldown_until[active_key] = time.time() + cooldown_s
-                            if attempt == 0 and "limit: 0" not in low_err and len(key_sequence) == 1:
+                                if is_daily_limit:
+                                    key_exhausted = True
+                                    break
+                            if attempt == 0 and not is_daily_limit and len(key_sequence) == 1:
                                 logger.warning("Gemini transient error on '%s' (%s); retrying in 2.5s...", model_name, exc)
                                 time.sleep(2.5)
                                 continue

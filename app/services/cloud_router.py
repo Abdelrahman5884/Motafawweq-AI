@@ -93,6 +93,18 @@ def _is_daily_quota_error(exc: Exception) -> bool:
     )
 
 
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        msg.startswith("401 ")
+        or msg.startswith("403 ")
+        or "invalid_api_key" in msg
+        or "invalid api key" in msg
+        or "unauthorized" in msg
+        or "authentication" in msg
+    )
+
+
 def _is_model_unavailable_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
@@ -325,6 +337,13 @@ class _OpenAICompatibleFreeClient:
                 except Exception as exc:
                     last_exc = exc
                     self._last_error = str(exc)
+                    if _is_auth_error(exc):
+                        with self._lock:
+                            for m in candidates:
+                                self._slot_cooldown_until[(api_key, m)] = time.time() + 600.0
+                        tried.update((api_key, m) for m in candidates)
+                        logger.warning("%s auth error on key; skipping remaining models for this key.", self.display_name)
+                        continue
                     if _is_model_unavailable_error(exc):
                         logger.warning("%s model '%s' unavailable (%s); trying next.", self.display_name, model_name, exc)
                         if not is_multimodal:

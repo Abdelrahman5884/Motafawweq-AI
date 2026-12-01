@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     gemini_pro_model: str = Field(default="gemini-2.5-pro", alias="GEMINI_PRO_MODEL")
     gemini_stt_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_STT_MODEL")
     gemini_fallback_models: str = Field(
-        default="gemini-2.5-flash,gemini-3.8-flash,gemini-2.5-flash-lite,gemma-4-31b-it",
+        default="gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash,gemma-3-27b-it",
         alias="GEMINI_FALLBACK_MODELS",
     )
     gemini_use_pro_for_complex: bool = Field(default=False, alias="GEMINI_USE_PRO_FOR_COMPLEX")
@@ -64,14 +64,14 @@ class Settings(BaseSettings):
     groq_api_keys: str = Field(default="", alias="GROQ_API_KEYS")
     groq_base_url: str = Field(default="https://api.groq.com/openai/v1", alias="GROQ_BASE_URL")
     groq_model: str = Field(default="llama-3.3-70b-versatile", alias="GROQ_MODEL")
-    groq_vision_model: str = Field(default="qwen/qwen3.8-27b", alias="GROQ_VISION_MODEL")
+    groq_vision_model: str = Field(default="meta-llama/llama-4-scout-17b-16e-instruct", alias="GROQ_VISION_MODEL")
     groq_stt_model: str = Field(default="whisper-large-v3-turbo", alias="GROQ_STT_MODEL")
     groq_fallback_models: str = Field(
-        default="llama-3.3-70b-versatile,qwen/qwen3.8-27b,llama-3.1-8b-instant",
+        default="llama-3.3-70b-versatile,qwen/qwen3-32b,llama-3.1-8b-instant",
         alias="GROQ_FALLBACK_MODELS",
     )
     groq_vision_fallback_models: str = Field(
-        default="qwen/qwen3.8-27b,meta-llama/llama-4-scout-17b-16e-instruct",
+        default="meta-llama/llama-4-scout-17b-16e-instruct,meta-llama/llama-4-maverick-17b-128e-instruct",
         alias="GROQ_VISION_FALLBACK_MODELS",
     )
 

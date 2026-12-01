@@ -17,19 +17,19 @@ from app.services.stt_service import HybridSttEngine
 
 
 def test_gemini_provider_routing_modes() -> None:
-    s_auto_no_key = Settings(AI_PROVIDER="auto", GEMINI_API_KEY="")
+    s_auto_no_key = Settings(_env_file=None, AI_PROVIDER="auto", GEMINI_API_KEY="")
     assert s_auto_no_key.use_gemini is False
     assert s_auto_no_key.active_provider_name == "local"
 
-    s_auto_with_key = Settings(AI_PROVIDER="auto", GEMINI_API_KEY="test-key-123")
+    s_auto_with_key = Settings(_env_file=None, AI_PROVIDER="auto", GEMINI_API_KEY="test-key-123")
     assert s_auto_with_key.use_gemini is True
     assert s_auto_with_key.active_provider_name == "gemini"
 
-    s_local_forced = Settings(AI_PROVIDER="local", GEMINI_API_KEY="test-key-123")
+    s_local_forced = Settings(_env_file=None, AI_PROVIDER="local", GEMINI_API_KEY="test-key-123")
     assert s_local_forced.use_gemini is False
     assert s_local_forced.active_provider_name == "local"
 
-    s_gemini_forced = Settings(AI_PROVIDER="gemini", GEMINI_API_KEY="test-key-123")
+    s_gemini_forced = Settings(_env_file=None, AI_PROVIDER="gemini", GEMINI_API_KEY="test-key-123")
     assert s_gemini_forced.use_gemini is True
     assert s_gemini_forced.active_provider_name == "gemini"
 
