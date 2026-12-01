@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import sys
 import threading
 from contextlib import contextmanager
 from typing import Callable, Iterator
@@ -91,6 +92,8 @@ class GpuCoordinator:
 
     @staticmethod
     def vram_snapshot() -> dict[str, int] | None:
+        if "torch" not in sys.modules:
+            return None
         try:
             import torch
 
