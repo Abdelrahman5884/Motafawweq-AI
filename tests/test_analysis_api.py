@@ -280,8 +280,11 @@ def test_analysis_api_end_to_end_with_mock_engine(monkeypatch) -> None:
 
 
 def test_health_exposes_all_ai_capabilities() -> None:
+    from app.core.config import get_settings
+
     client = TestClient(app)
-    res = client.get("/health")
+    secret = get_settings().ai_internal_secret
+    res = client.get("/health", headers={"X-AI-Internal-Secret": secret})
     assert res.status_code == 200
     body = res.json()
     assert body["status"] == "ok"

@@ -168,8 +168,11 @@ def test_groq_whisper_stt_parses_verbose_json_segments(monkeypatch, tmp_path: Pa
 
 
 def test_health_exposes_cloud_router_metadata() -> None:
+    from app.core.config import get_settings
+
     client = TestClient(app)
-    res = client.get("/health")
+    secret = get_settings().ai_internal_secret
+    res = client.get("/health", headers={"X-AI-Internal-Secret": secret})
     assert res.status_code == 200
     body = res.json()
     assert body["version"] == "3.2.0"

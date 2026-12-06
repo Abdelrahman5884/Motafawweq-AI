@@ -1147,6 +1147,7 @@ class SttJobManager:
                     pass
 
 
+_singleton_lock = threading.RLock()
 _engine_singleton: HybridSttEngine | None = None
 _job_manager_singleton: SttJobManager | None = None
 
@@ -1154,12 +1155,16 @@ _job_manager_singleton: SttJobManager | None = None
 def get_stt_engine() -> HybridSttEngine:
     global _engine_singleton
     if _engine_singleton is None:
-        _engine_singleton = HybridSttEngine()
+        with _singleton_lock:
+            if _engine_singleton is None:
+                _engine_singleton = HybridSttEngine()
     return _engine_singleton
 
 
 def get_stt_job_manager() -> SttJobManager:
     global _job_manager_singleton
     if _job_manager_singleton is None:
-        _job_manager_singleton = SttJobManager(get_stt_engine())
+        with _singleton_lock:
+            if _job_manager_singleton is None:
+                _job_manager_singleton = SttJobManager(get_stt_engine())
     return _job_manager_singleton

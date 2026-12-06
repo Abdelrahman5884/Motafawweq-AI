@@ -269,10 +269,19 @@ def extract_document_segments(
     if suffix == ".pdf":
         from pypdf import PdfReader
 
-        reader = PdfReader(str(file_path))
+        try:
+            reader = PdfReader(str(file_path))
+            if getattr(reader, "is_encrypted", False):
+                raise ValueError("ملف PDF محمي بكلمة مرور ولا يمكن قراءته.")
+            pages = reader.pages
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("تعذر قراءة ملف PDF؛ تأكد أن الملف سليم وغير تالف.") from exc
+
         total_chars = 0
         max_pdf_pages = 150
-        for page_idx, page in enumerate(reader.pages):
+        for page_idx, page in enumerate(pages):
             if page_idx >= max_pdf_pages or total_chars >= max_chars:
                 break
             try:

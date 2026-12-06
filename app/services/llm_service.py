@@ -1796,7 +1796,7 @@ class LlmAnalysisEngine:
         ai_cache = get_ai_cache() if self.settings is get_settings() else None
         raw_full_text_digest = hash_text_key(
             *(getattr(seg, "text", "") for seg in (req.segments or [])),
-            req.text or "",
+            getattr(req, "raw_text", None) or "",
         )
         cache_key = hash_text_key(
             "v3.3-scoped",
@@ -2670,13 +2670,14 @@ class AnalysisJobManager:
 
     def _evict_expired(self) -> None:
         cutoff = time.time() - self.settings.ai_job_ttl_seconds
-        stale = [
-            jid
-            for jid, st in self._jobs.items()
-            if st.status in ("completed", "failed") and st.updated_at < cutoff
-        ]
-        for jid in stale:
-            self._jobs.pop(jid, None)
+        with self._lock:
+            stale = [
+                jid
+                for jid, st in self._jobs.items()
+                if st.status in ("completed", "failed") and st.updated_at < cutoff
+            ]
+            for jid in stale:
+                self._jobs.pop(jid, None)
 
     def _update(self, job_id: str, **kwargs) -> None:
         with self._lock:

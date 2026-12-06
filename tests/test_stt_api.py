@@ -19,7 +19,15 @@ from app.services.vad_chunker import segment_speech_with_vad
 
 def test_health_endpoint_is_accessible() -> None:
     client = TestClient(app)
-    resp = client.get("/health")
+    # Public liveness probe exposes minimal fields only
+    pub = client.get("/health")
+    assert pub.status_code == 200
+    assert pub.json()["status"] == "ok"
+    assert "stt" not in pub.json()
+
+    # Authenticated internal probe returns full telemetry & capabilities
+    secret = get_settings().ai_internal_secret
+    resp = client.get("/health", headers={"X-AI-Internal-Secret": secret})
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"

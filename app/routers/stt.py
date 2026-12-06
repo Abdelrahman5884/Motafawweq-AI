@@ -151,5 +151,10 @@ async def transcribe_sync(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc) or "فشل تفريغ الصوت. يرجى إعادة المحاولة.",
+        ) from exc
     finally:
         temp_path.unlink(missing_ok=True)
