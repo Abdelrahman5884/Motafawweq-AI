@@ -47,6 +47,8 @@ def _decode_with_pyav(file_path: Path, sampling_rate: int = TARGET_SAMPLE_RATE) 
     )
 
     chunks: list[np.ndarray] = []
+    max_samples = sampling_rate * 7200  # 2-hour PCM ceiling (~230 MB int16 max)
+    total_samples = 0
     with av.open(str(file_path), mode="r") as container:
         audio_streams = [s for s in container.streams if s.type == "audio"]
         if not audio_streams:
@@ -55,11 +57,19 @@ def _decode_with_pyav(file_path: Path, sampling_rate: int = TARGET_SAMPLE_RATE) 
         stream = audio_streams[0]
         for frame in container.decode(stream):
             for resampled in resampler.resample(frame):
-                chunks.append(resampled.to_ndarray().reshape(-1))
+                arr = resampled.to_ndarray().reshape(-1)
+                total_samples += int(arr.size)
+                if total_samples > max_samples:
+                    raise ValueError("Audio duration exceeds the maximum allowed limit (2 hours).")
+                chunks.append(arr)
 
         # Flush buffered samples from resampler
         for resampled in resampler.resample(None):
-            chunks.append(resampled.to_ndarray().reshape(-1))
+            arr = resampled.to_ndarray().reshape(-1)
+            total_samples += int(arr.size)
+            if total_samples > max_samples:
+                raise ValueError("Audio duration exceeds the maximum allowed limit (2 hours).")
+            chunks.append(arr)
 
     if not chunks:
         return np.zeros(0, dtype=np.float32)
@@ -165,6 +175,8 @@ def download_embed_audio(raw_url: str, target_dir: Path, max_bytes: int) -> Path
         "socket_timeout": 30,
         "retries": 2,
         "nocheckcertificate": False,
+        "allowed_extractors": ["youtube", "vimeo", "Youtube", "Vimeo"],
+        "match_filter": yt_dlp.utils.match_filter_func("!is_live & !is_upcoming & duration <= 7200"),
     }
 
     try:
@@ -174,8 +186,12 @@ def download_embed_audio(raw_url: str, target_dir: Path, max_bytes: int) -> Path
                 raise ValueError("Could not extract media metadata from this link.")
             downloaded = ydl.prepare_filename(info)
     except ValueError:
+        for leftover in target_dir.glob(f"{stem}.*"):
+            leftover.unlink(missing_ok=True)
         raise
     except Exception as exc:
+        for leftover in target_dir.glob(f"{stem}.*"):
+            leftover.unlink(missing_ok=True)
         logger.warning("yt-dlp download failed for %s: %s", safe_url, exc)
         raise ValueError(
             "Could not fetch audio from this video link. Make sure the video is public and accessible, or upload the audio/video file directly."

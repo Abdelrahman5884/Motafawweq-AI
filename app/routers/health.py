@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+import hmac
+
+from fastapi import APIRouter, Header
 
 from app.core.config import get_settings
 from app.core.gpu_manager import get_gpu_coordinator
@@ -16,8 +18,21 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/health")
-def health_check() -> dict:
+def health_check(
+    x_ai_internal_secret: str | None = Header(default=None, alias="X-AI-Internal-Secret"),
+) -> dict:
     settings = get_settings()
+    expected = (settings.ai_internal_secret or "").strip()
+    is_authenticated = bool(
+        expected and x_ai_internal_secret and hmac.compare_digest(x_ai_internal_secret, expected)
+    )
+
+    if not is_authenticated:
+        return {
+            "status": "ok",
+            "service": "motafawweq-ai",
+            "version": "3.2.0",
+        }
     stt_engine = get_stt_engine()
     llm_engine = get_llm_engine()
     gemini = get_gemini_client()

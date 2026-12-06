@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     ai_host: str = Field(default="127.0.0.1", alias="AI_HOST")
     ai_port: int = Field(default=8001, alias="AI_PORT")
     ai_internal_secret: str = Field(
-        default="motafawweq-local-ai-secret-change-in-prod",
+        default="",
         alias="AI_INTERNAL_SECRET",
     )
 

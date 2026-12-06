@@ -834,7 +834,12 @@ class HybridSttEngine:
                     from app.services.ai_cache import get_ai_cache, hash_file, hash_text_key
 
                     cache = get_ai_cache()
-                    audio_key = hash_text_key(hash_file(file_path), (language or "auto").lower(), speaker or "")
+                    audio_key = hash_text_key(
+                        hash_file(file_path),
+                        (language or "auto").lower(),
+                        speaker or "",
+                        (context or "").strip()[:400],
+                    )
                     cached_stt = cache.get("stt", audio_key)
                     if isinstance(cached_stt, dict):
                         if progress_cb:

@@ -1794,12 +1794,20 @@ class LlmAnalysisEngine:
         from app.services.ai_cache import get_ai_cache, hash_text_key
 
         ai_cache = get_ai_cache() if self.settings is get_settings() else None
+        raw_full_text_digest = hash_text_key(
+            *(getattr(seg, "text", "") for seg in (req.segments or [])),
+            req.text or "",
+        )
         cache_key = hash_text_key(
-            "v3-langmode",
+            "v3.3-scoped",
             mode,
             source_lang,
             sorted(tasks),
             int(req.quiz_count or self.settings.llm_default_quiz_count),
+            (req.title or "").strip(),
+            (req.subject or "").strip(),
+            (req.grade or "").strip(),
+            raw_full_text_digest,
             transcript_text,
             mistakes_text,
         )

@@ -71,7 +71,12 @@ def _read_zip_xml_safely(zf: zipfile.ZipFile, member_name: str, budget_left: int
     info = zf.getinfo(member_name)
     if info.file_size > budget_left:
         raise ValueError("Document archive exceeds safe XML decompression limit.")
-    return zf.read(info)
+    # SECURITY: Never trust ZipInfo.file_size alone; enforce actual decompressed byte limit on stream.
+    with zf.open(info, "r") as stream:
+        data = stream.read(budget_left + 1)
+    if len(data) > budget_left:
+        raise ValueError("Document archive exceeds safe XML decompression limit.")
+    return data
 
 
 def _extract_docx_chunks(file_path: Path, max_chars: int) -> list[str]:
@@ -266,8 +271,9 @@ def extract_document_segments(
 
         reader = PdfReader(str(file_path))
         total_chars = 0
+        max_pdf_pages = 150
         for page_idx, page in enumerate(reader.pages):
-            if total_chars >= max_chars:
+            if page_idx >= max_pdf_pages or total_chars >= max_chars:
                 break
             try:
                 page_text = _clean_doc_text(page.extract_text() or "")

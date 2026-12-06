@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import Settings, get_settings
 from app.core.security import verify_internal_secret
@@ -193,7 +194,7 @@ async def extract_text_from_file(
                 out.write(chunk)
 
         speaker = label.strip()[:120] if label and label.strip() else None
-        segments = extract_document_segments(temp_path, speaker_label=speaker)
+        segments = await run_in_threadpool(extract_document_segments, temp_path, speaker_label=speaker)
         joined_text = "\n\n".join(seg.text for seg in segments if seg.text)
         kind = "image" if suffix in IMAGE_EXTENSIONS else "document"
         return ExtractTextResponse(

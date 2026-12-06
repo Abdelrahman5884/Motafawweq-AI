@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import Settings, get_settings
 from app.core.security import verify_internal_secret
@@ -138,7 +139,8 @@ async def transcribe_sync(
     """Synchronous transcription endpoint for short clips and direct diagnostics."""
     temp_path = await _persist_upload_to_temp(file, settings)
     try:
-        return get_stt_engine().transcribe_file(
+        return await run_in_threadpool(
+            get_stt_engine().transcribe_file,
             temp_path,
             language=language,
             speaker=(speaker or "المعلم").strip() or "المعلم",
