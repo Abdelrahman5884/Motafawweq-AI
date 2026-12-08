@@ -101,9 +101,12 @@ def detect_compute_device(
     """Resolve optimal (device, compute_type, gpu_name) with safe CPU fallback."""
     configure_runtime_paths()
 
-    import ctranslate2
-
     gpu_name = query_gpu_name()
+    try:
+        import ctranslate2
+    except ImportError:
+        return "cpu", "int8", gpu_name
+
     cuda_available = False
     try:
         cuda_available = ctranslate2.get_cuda_device_count() > 0
