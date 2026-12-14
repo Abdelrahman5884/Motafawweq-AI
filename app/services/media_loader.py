@@ -158,7 +158,12 @@ def validate_embed_url(raw_url: str) -> str:
 
 def download_embed_audio(raw_url: str, target_dir: Path, max_bytes: int) -> Path:
     """Download the best audio-only stream from a verified YouTube/Vimeo link via yt-dlp."""
-    import yt_dlp
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise ValueError(
+            "التفريغ المباشر من روابط YouTube/Vimeo غير متاح على الخادم السحابي؛ يرجى رفع ملف الصوت أو الفيديو أو صور السبورة/PDF مباشرة."
+        ) from exc
 
     safe_url = validate_embed_url(raw_url)
     target_dir.mkdir(parents=True, exist_ok=True)
