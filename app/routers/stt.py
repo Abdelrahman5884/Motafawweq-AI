@@ -25,34 +25,43 @@ CHUNK_SIZE = 1024 * 1024  # 1 MB streaming chunks
 
 async def _persist_upload_to_temp(upload: UploadFile, settings: Settings) -> Path:
     temp_dir = Path(settings.ai_temp_dir)
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    await run_in_threadpool(temp_dir.mkdir, parents=True, exist_ok=True)
     ext = sanitize_extension(upload.filename)
     target = temp_dir / f"stt_{uuid.uuid4().hex}{ext}"
 
     written = 0
+    out = None
     try:
-        with target.open("wb") as out:
-            while True:
-                chunk = await upload.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > settings.max_upload_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"Media file exceeds maximum allowed size ({settings.ai_max_upload_mb} MB).",
-                    )
-                out.write(chunk)
+        out = await run_in_threadpool(target.open, "wb")
+        while True:
+            chunk = await upload.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > settings.max_upload_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Media file exceeds maximum allowed size ({settings.ai_max_upload_mb} MB).",
+                )
+            await run_in_threadpool(out.write, chunk)
     except HTTPException:
+        if out is not None:
+            await run_in_threadpool(out.close)
+            out = None
         target.unlink(missing_ok=True)
         raise
     except Exception as exc:
+        if out is not None:
+            await run_in_threadpool(out.close)
+            out = None
         target.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Failed to read uploaded media file.",
         ) from exc
     finally:
+        if out is not None:
+            await run_in_threadpool(out.close)
         await upload.close()
 
     if written == 0:

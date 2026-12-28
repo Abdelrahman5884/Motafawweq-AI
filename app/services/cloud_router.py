@@ -181,6 +181,8 @@ class _OpenAICompatibleFreeClient:
         self._vision_fallback_models = [m.strip() for m in (vision_fallback_models or []) if m.strip()]
         self._extra_headers = dict(extra_headers or {})
         self._timeout = timeout_seconds
+        self._http_client: httpx.Client | None = None
+        self._http_client_cls: type | None = None
         self._lock = threading.Lock()
         self._rr_cursor = 0
         self._slot_cooldown_until: dict[tuple[str, str], float] = {}
@@ -258,6 +260,24 @@ class _OpenAICompatibleFreeClient:
             logger.debug("%s dynamic model discovery skipped: %s", self.display_name, exc)
         return None
 
+    def _get_http_client(self) -> tuple[httpx.Client, bool]:
+        """Return a pooled persistent httpx.Client (or an ephemeral one if httpx.Client was monkeypatched in tests)."""
+        current_cls = httpx.Client
+        with self._lock:
+            if self._http_client is not None and self._http_client_cls is current_cls:
+                return self._http_client, False
+            try:
+                client = current_cls(
+                    timeout=self._timeout,
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
+                )
+                self._http_client = client
+                self._http_client_cls = current_cls
+                return client, False
+            except TypeError:
+                # Test double that only accepts `timeout=...`
+                return current_cls(timeout=self._timeout), True
+
     def _chat_with_fallback(
         self,
         *,
@@ -286,13 +306,16 @@ class _OpenAICompatibleFreeClient:
                     cooled_slots.append(pair)
                 else:
                     slots.append(pair)
-        plan = slots + cooled_slots
+        # Respect cooldowns strictly: never waste round-trips retrying known-exhausted slots while healthy slots exist.
+        # If every slot is cooling, probe at most 1 earliest candidate so fail-over to the next provider happens fast.
+        plan = slots if slots else cooled_slots[:1]
 
         last_exc: Exception | None = None
         tried: set[tuple[str, str]] = set()
         idx = 0
 
-        with httpx.Client(timeout=self._timeout) as client:
+        client, is_ephemeral = self._get_http_client()
+        try:
             while idx < len(plan):
                 api_key, model_name = plan[idx]
                 idx += 1
@@ -356,6 +379,9 @@ class _OpenAICompatibleFreeClient:
                         logger.warning("%s rate-limited on '%s'; rotating key/model.", self.display_name, model_name)
                         continue
                     logger.warning("%s call failed on '%s': %s", self.display_name, model_name, exc)
+        finally:
+            if is_ephemeral and hasattr(client, "close"):
+                client.close()
 
         raise RuntimeError(f"{self.display_name} request failed: {last_exc}") from last_exc
 

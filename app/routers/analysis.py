@@ -102,29 +102,36 @@ async def create_document_analysis_job(
         parsed_tasks = ["chapters", "concept_graph", "summary"]
 
     temp_dir = Path(settings.ai_temp_dir)
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    await run_in_threadpool(temp_dir.mkdir, parents=True, exist_ok=True)
     temp_path = temp_dir / f"doc_{uuid.uuid4().hex}{suffix}"
 
+    out = None
     try:
         written = 0
-        with temp_path.open("wb") as out:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > settings.max_upload_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"Document exceeds maximum allowed size ({settings.ai_max_upload_mb} MB).",
-                    )
-                out.write(chunk)
+        out = await run_in_threadpool(temp_path.open, "wb")
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > settings.max_upload_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Document exceeds maximum allowed size ({settings.ai_max_upload_mb} MB).",
+                )
+            await run_in_threadpool(out.write, chunk)
     except HTTPException:
+        if out is not None:
+            await run_in_threadpool(out.close)
+            out = None
         shutil.rmtree(temp_path, ignore_errors=True)
         if temp_path.exists():
             temp_path.unlink(missing_ok=True)
         raise
     except Exception as exc:
+        if out is not None:
+            await run_in_threadpool(out.close)
+            out = None
         if temp_path.exists():
             temp_path.unlink(missing_ok=True)
         raise HTTPException(
@@ -132,6 +139,8 @@ async def create_document_analysis_job(
             detail=f"Failed to store uploaded document: {exc}",
         ) from exc
     finally:
+        if out is not None:
+            await run_in_threadpool(out.close)
         await file.close()
 
     manager = get_analysis_job_manager()
@@ -175,23 +184,26 @@ async def extract_text_from_file(
         )
 
     temp_dir = Path(settings.ai_temp_dir)
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    await run_in_threadpool(temp_dir.mkdir, parents=True, exist_ok=True)
     temp_path = temp_dir / f"extract_{uuid.uuid4().hex}{suffix}"
 
+    out = None
     try:
         written = 0
-        with temp_path.open("wb") as out:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > settings.max_upload_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"File exceeds maximum allowed size ({settings.ai_max_upload_mb} MB).",
-                    )
-                out.write(chunk)
+        out = await run_in_threadpool(temp_path.open, "wb")
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > settings.max_upload_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"File exceeds maximum allowed size ({settings.ai_max_upload_mb} MB).",
+                )
+            await run_in_threadpool(out.write, chunk)
+        await run_in_threadpool(out.close)
+        out = None
 
         speaker = label.strip()[:120] if label and label.strip() else None
         segments = await run_in_threadpool(extract_document_segments, temp_path, speaker_label=speaker)
@@ -214,6 +226,8 @@ async def extract_text_from_file(
             detail=f"Failed to extract text from file: {exc}",
         ) from exc
     finally:
+        if out is not None:
+            await run_in_threadpool(out.close)
         await file.close()
         if temp_path.exists():
             temp_path.unlink(missing_ok=True)

@@ -28,6 +28,7 @@ MAX_IMAGE_SIDE_PX = 2048
 
 _ocr_reader = None
 _ocr_lock = threading.Lock()
+_ocr_infer_sem = threading.Semaphore(2)
 
 
 def _clean_doc_text(text: str) -> str:
@@ -232,7 +233,8 @@ def _extract_image_chunks(file_path: Path, max_chars: int) -> list[str]:
         raise ValueError(f"Uploaded file is not a valid image: {exc}") from exc
 
     reader = _get_ocr_reader()
-    detections = reader.readtext(image_np, detail=1, paragraph=True)
+    with _ocr_infer_sem:
+        detections = reader.readtext(image_np, detail=1, paragraph=True)
     if not detections:
         return []
 

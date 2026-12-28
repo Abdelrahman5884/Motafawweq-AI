@@ -64,6 +64,7 @@ class PersistentAiCache:
         cache_dir = Path(self.settings.ai_cache_dir)
         self._db_path = db_path or (cache_dir / "ai_cache.sqlite")
         self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
         self._hits = 0
         self._misses = 0
         self._tokens_saved = 0
@@ -76,16 +77,20 @@ class PersistentAiCache:
                 logger.warning("Failed to initialize AI SQLite cache (%s); running without cache.", exc)
                 self._enabled = False
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn = conn
+        return self._conn
 
     def _init_db(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            with closing(self._connect()) as conn, conn:
+            conn = self._get_conn()
+            with conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS ai_cache (
@@ -115,25 +120,29 @@ class PersistentAiCache:
         now = time.time()
         try:
             with self._lock:
-                with closing(self._connect()) as conn, conn:
-                    row = conn.execute(
-                        "SELECT payload_json, estimated_tokens, created_at FROM ai_cache WHERE cache_key = ?",
-                        (full_key,),
-                    ).fetchone()
-                    if row is None:
-                        self._misses += 1
-                        return None
-                    payload_json, est_tokens, created_at = row
-                    if (now - float(created_at)) > self._ttl_seconds:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT payload_json, estimated_tokens, created_at, last_accessed_at FROM ai_cache WHERE cache_key = ?",
+                    (full_key,),
+                ).fetchone()
+                if row is None:
+                    self._misses += 1
+                    return None
+                payload_json, est_tokens, created_at, last_accessed_at = row
+                if (now - float(created_at)) > self._ttl_seconds:
+                    with conn:
                         conn.execute("DELETE FROM ai_cache WHERE cache_key = ?", (full_key,))
-                        self._misses += 1
-                        return None
-                    conn.execute(
-                        "UPDATE ai_cache SET last_accessed_at = ?, hit_count = hit_count + 1 WHERE cache_key = ?",
-                        (now, full_key),
-                    )
-                    self._hits += 1
-                    self._tokens_saved += max(0, int(est_tokens or 0))
+                    self._misses += 1
+                    return None
+                # Avoid turning every read hit into a SQLite write lock; refresh LRU timestamp at most once per hour
+                if (now - float(last_accessed_at or 0.0)) > 3600.0:
+                    with conn:
+                        conn.execute(
+                            "UPDATE ai_cache SET last_accessed_at = ?, hit_count = hit_count + 1 WHERE cache_key = ?",
+                            (now, full_key),
+                        )
+                self._hits += 1
+                self._tokens_saved += max(0, int(est_tokens or 0))
             return json.loads(payload_json)
         except Exception as exc:
             logger.debug("AI cache get error (%s): %s", namespace, exc)
@@ -148,7 +157,8 @@ class PersistentAiCache:
             serialized = json.dumps(value, ensure_ascii=False)
             est = max(0, int(estimated_tokens))
             with self._lock:
-                with closing(self._connect()) as conn, conn:
+                conn = self._get_conn()
+                with conn:
                     conn.execute(
                         """
                         INSERT INTO ai_cache (cache_key, namespace, payload_json, estimated_tokens, created_at, last_accessed_at, hit_count)
@@ -185,9 +195,9 @@ class PersistentAiCache:
         if self.enabled:
             try:
                 with self._lock:
-                    with closing(self._connect()) as conn, conn:
-                        row = conn.execute("SELECT COUNT(*) FROM ai_cache").fetchone()
-                        entries = int(row[0]) if row else 0
+                    conn = self._get_conn()
+                    row = conn.execute("SELECT COUNT(*) FROM ai_cache").fetchone()
+                    entries = int(row[0]) if row else 0
             except Exception:
                 entries = 0
         total_lookups = self._hits + self._misses
