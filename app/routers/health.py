@@ -82,6 +82,8 @@ def health_check(
             "multi_key_pool",
             "content_hash_cache",
             "multi_task_prompt_fusion",
+            "voice_assistant",
+            "neural_tts",
         ],
         "cache": ai_cache.stats(),
         "cloud_router": router_snap,

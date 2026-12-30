@@ -10,7 +10,7 @@ from fastapi import FastAPI
 
 from app.core.config import get_settings
 from app.core.cuda_env import configure_runtime_paths
-from app.routers import analysis, health, stt
+from app.routers import analysis, assistant, health, stt
 from app.services.ai_cache import get_ai_cache
 from app.services.cloud_router import get_cloud_router
 from app.services.llm_service import get_analysis_job_manager
@@ -66,3 +66,4 @@ app = FastAPI(
 app.include_router(health.router)
 app.include_router(stt.router)
 app.include_router(analysis.router)
+app.include_router(assistant.router)
