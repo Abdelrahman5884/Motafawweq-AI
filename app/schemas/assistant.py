@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class AssistantHistoryItem(BaseModel):
@@ -17,6 +17,13 @@ class AssistantToolDefinition(BaseModel):
     description: str = Field(..., min_length=1, max_length=500)
     parameters: dict[str, Any] = Field(default_factory=dict)
     requires_confirmation: bool = False
+
+    @field_validator("parameters", mode="before")
+    @classmethod
+    def _coerce_empty_list_to_dict(cls, v: Any) -> Any:
+        if v is None or (isinstance(v, list) and len(v) == 0):
+            return {}
+        return v
 
 
 class AssistantPendingConfirmation(BaseModel):
@@ -33,6 +40,13 @@ class AssistantPlanRequest(BaseModel):
     user_context: dict[str, Any] = Field(default_factory=dict)
     tools: list[AssistantToolDefinition] = Field(default_factory=list, max_length=50)
     pending_confirmation: AssistantPendingConfirmation | None = None
+
+    @field_validator("user_context", mode="before")
+    @classmethod
+    def _coerce_ctx_list_to_dict(cls, v: Any) -> Any:
+        if v is None or (isinstance(v, list) and len(v) == 0):
+            return {}
+        return v
 
 
 class AssistantPlannedAction(BaseModel):

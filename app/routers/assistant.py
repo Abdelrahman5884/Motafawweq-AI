@@ -79,10 +79,21 @@ async def assistant_transcribe(
     try:
         return await run_in_threadpool(transcribe_voice_command, temp_path, language)
     except Exception as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "no clear speech" in low or "no speech" in low or "empty" in low:
+            logger.info("Voice command contained no clear speech: %s", msg)
+            return AssistantTranscribeResponse(
+                text="",
+                language=(language or "ar"),
+                model="no-speech",
+                duration_seconds=0,
+                processing_seconds=0.0,
+            )
         logger.warning("Voice command transcription failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc) or "Could not transcribe voice audio.",
+            detail=msg or "Could not transcribe voice audio.",
         ) from exc
     finally:
         temp_path.unlink(missing_ok=True)
