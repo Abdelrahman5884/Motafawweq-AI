@@ -492,16 +492,16 @@ class GroqOpenSourceClient(_OpenAICompatibleFreeClient):
                     continue
                 for api_key in self._ordered_keys():
                     headers = {"Authorization": f"Bearer {api_key}"}
-                    data_fields: list[tuple[str, str]] = [
-                        ("model", model_name),
-                        ("response_format", "verbose_json"),
-                        ("timestamp_granularities[]", "segment"),
-                        ("temperature", "0"),
-                    ]
+                    data_fields: dict[str, str] = {
+                        "model": model_name,
+                        "response_format": "verbose_json",
+                        "timestamp_granularities[]": "segment",
+                        "temperature": "0",
+                    }
                     if norm_lang:
-                        data_fields.append(("language", norm_lang[:5]))
+                        data_fields["language"] = norm_lang[:5]
                     if context and context.strip():
-                        data_fields.append(("prompt", context.strip()[:220]))
+                        data_fields["prompt"] = context.strip()[:220]
 
                     try:
                         with file_path.open("rb") as fh:

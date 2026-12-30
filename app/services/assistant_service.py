@@ -420,16 +420,34 @@ def plan_assistant_turn(req: AssistantPlanRequest) -> AssistantPlanResponse:
     used_provider = "unknown"
 
     if router.is_active:
-        try:
-            parsed, used_model, used_provider = router.generate_json(
-                system_prompt,
-                user_prompt,
-                prefer_pro=False,
-                max_output_tokens=1536,
-            )
-        except Exception as exc:
-            logger.warning("Assistant cloud planning failed: %s", exc)
-            parsed = None
+        # Prefer ultra-fast Groq LPU (~300ms) first for interactive voice turns, then failover across CloudAiRouter
+        if router.groq.is_configured:
+            try:
+                parsed, used_model = router.groq.generate_json(
+                    system_prompt,
+                    user_prompt,
+                    max_output_tokens=1024,
+                )
+                if isinstance(parsed, dict):
+                    used_model = f"Groq ({used_model})"
+                    used_provider = "groq"
+                else:
+                    parsed = None
+            except Exception as exc:
+                logger.warning("Assistant fast Groq LPU failed (%s); failing over to CloudAiRouter.", exc)
+                parsed = None
+
+        if not isinstance(parsed, dict):
+            try:
+                parsed, used_model, used_provider = router.generate_json(
+                    system_prompt,
+                    user_prompt,
+                    prefer_pro=False,
+                    max_output_tokens=1024,
+                )
+            except Exception as exc:
+                logger.warning("Assistant cloud planning failed: %s", exc)
+                parsed = None
 
     if not isinstance(parsed, dict):
         return _rule_based_fallback(req)
