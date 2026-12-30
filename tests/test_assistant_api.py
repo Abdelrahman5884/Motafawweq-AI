@@ -120,3 +120,27 @@ def test_assistant_speak_streams_audio(monkeypatch):
     assert resp.headers["content-type"].startswith("audio/mpeg")
     assert resp.headers["x-assistant-voice"] == "ar-EG-SalmaNeural"
     assert resp.content == b"FAKE_MP3_BYTES"
+
+
+def test_assistant_live_token_endpoint_returns_ephemeral_token(monkeypatch):
+    from app.routers import assistant as assistant_router
+
+    def _fake_live_token():
+        return {
+            "token": "auth_tokens/unit-test-token",
+            "ws_url": "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained",
+            "model": "models/gemini-3.1-flash-live-preview",
+            "fallback_model": "models/gemini-2.5-flash-native-audio-latest",
+            "expires_in_seconds": 1800,
+        }
+
+    monkeypatch.setattr(assistant_router, "create_gemini_live_ephemeral_token", _fake_live_token)
+
+    client = TestClient(app)
+    resp = client.post("/api/v1/assistant/live-token", headers=_headers())
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["token"] == "auth_tokens/unit-test-token"
+    assert data["model"] == "models/gemini-3.1-flash-live-preview"
+    assert data["fallback_model"] == "models/gemini-2.5-flash-native-audio-latest"
+    assert data["expires_in_seconds"] == 1800

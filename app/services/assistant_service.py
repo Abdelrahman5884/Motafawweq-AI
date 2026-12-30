@@ -421,7 +421,8 @@ def plan_assistant_turn(req: AssistantPlanRequest) -> AssistantPlanResponse:
 
     if router.is_active:
         # Prefer ultra-fast Groq LPU (~300ms) first for interactive voice turns, then failover across CloudAiRouter
-        if router.groq.is_configured:
+        groq_client = getattr(router, "groq", None)
+        if groq_client is not None and getattr(groq_client, "is_configured", False):
             try:
                 parsed, used_model = router.groq.generate_json(
                     system_prompt,
@@ -615,3 +616,56 @@ async def synthesize_speech_bytes(
 
     _tts_cache.set(cache_key, audio_bytes)
     return audio_bytes, resolved_voice
+
+
+LIVE_WS_URL = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
+)
+LIVE_PRIMARY_MODEL = "models/gemini-3.1-flash-live-preview"
+LIVE_FALLBACK_MODEL = "models/gemini-2.5-flash-native-audio-latest"
+
+
+def create_gemini_live_ephemeral_token() -> dict[str, Any]:
+    """Mint a single-use short-lived Gemini Live ephemeral token so the browser connects directly via WebSocket
+    without ever exposing the server's GEMINI_API_KEY."""
+    from datetime import datetime, timedelta, timezone
+    from google import genai
+
+    settings = get_settings()
+    keys = settings.gemini_key_pool
+    if not keys:
+        raise RuntimeError("GEMINI_API_KEY is not configured in Motafawweq-ai/.env.")
+
+    now = datetime.now(timezone.utc)
+    expire_time = (now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    new_session_expire_time = (now + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+
+    last_exc: Exception | None = None
+    for api_key in keys:
+        try:
+            client = genai.Client(api_key=api_key, http_options={"api_version": "v1alpha"})
+            tok = client.auth_tokens.create(
+                config={
+                    "uses": 1,
+                    "expire_time": expire_time,
+                    "new_session_expire_time": new_session_expire_time,
+                    "http_options": {"api_version": "v1alpha"},
+                }
+            )
+            token_name = str(getattr(tok, "name", "") or "").strip()
+            if not token_name:
+                raise RuntimeError("Gemini returned an empty ephemeral token.")
+            return {
+                "token": token_name,
+                "ws_url": LIVE_WS_URL,
+                "model": LIVE_PRIMARY_MODEL,
+                "fallback_model": LIVE_FALLBACK_MODEL,
+                "expires_in_seconds": 1800,
+            }
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Gemini Live ephemeral token minting failed on key: %s", exc)
+
+    raise RuntimeError(f"Failed to mint Gemini Live ephemeral token: {last_exc}") from last_exc
+

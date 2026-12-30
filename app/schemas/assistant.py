@@ -78,3 +78,12 @@ class AssistantTranscribeResponse(BaseModel):
     model: str = "unknown"
     duration_seconds: int = 0
     processing_seconds: float = 0.0
+
+
+class AssistantLiveTokenResponse(BaseModel):
+    token: str
+    ws_url: str
+    model: str
+    fallback_model: str
+    expires_in_seconds: int = 1800
+

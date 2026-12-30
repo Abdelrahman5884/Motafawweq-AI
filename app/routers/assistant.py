@@ -12,12 +12,14 @@ from fastapi.concurrency import run_in_threadpool
 from app.core.config import Settings, get_settings
 from app.core.security import verify_internal_secret
 from app.schemas.assistant import (
+    AssistantLiveTokenResponse,
     AssistantPlanRequest,
     AssistantPlanResponse,
     AssistantSpeakRequest,
     AssistantTranscribeResponse,
 )
 from app.services.assistant_service import (
+    create_gemini_live_ephemeral_token,
     plan_assistant_turn,
     synthesize_speech_bytes,
     transcribe_voice_command,
@@ -127,3 +129,17 @@ async def assistant_speak(payload: AssistantSpeakRequest) -> Response:
             "Cache-Control": "private, max-age=1800",
         },
     )
+
+
+@router.post("/live-token", response_model=AssistantLiveTokenResponse)
+async def assistant_live_token() -> AssistantLiveTokenResponse:
+    """Mint a single-use short-lived Gemini Live ephemeral token for direct browser WebSocket audio."""
+    try:
+        data = await run_in_threadpool(create_gemini_live_ephemeral_token)
+        return AssistantLiveTokenResponse(**data)
+    except Exception as exc:
+        logger.warning("Gemini Live token creation failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc) or "Could not initialize Gemini Live session.",
+        ) from exc
